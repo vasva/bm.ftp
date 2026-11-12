@@ -4,9 +4,21 @@ import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
+export interface AgentProgress {
+  phase: string;
+  message?: string;
+  currentItem?: string;
+  completed?: number;
+  total?: number;
+  transferred?: number;
+  totalBytes?: number;
+}
+
 export interface AgentRequest {
   method: string;
   params: Record<string, unknown>;
+  signal?: AbortSignal;
+  onProgress?: (progress: AgentProgress) => void;
 }
 
 export class AgentBridge {
@@ -18,7 +30,8 @@ export class AgentBridge {
   private readonly server = net.createServer((socket) => {
     if (this.sockets.size >= 8) { socket.destroy(); return; }
     this.sockets.add(socket);
-    socket.on('close', () => this.sockets.delete(socket));
+    const abort = new AbortController();
+    socket.on('close', () => { this.sockets.delete(socket); abort.abort(); });
     socket.on('error', () => undefined);
     socket.setTimeout(35_000, () => socket.destroy());
     socket.setEncoding('utf8');
@@ -37,7 +50,7 @@ export class AgentBridge {
         receivedRequest = true;
         const line = pending.slice(0, newline);
         pending = pending.slice(newline + 1);
-        void this.handleLine(line, socket);
+        void this.handleLine(line, socket, abort.signal);
       }
     });
   });
@@ -69,17 +82,23 @@ export class AgentBridge {
     if (process.platform !== 'win32') void fs.rm(this.endpoint, { force: true });
   }
 
-  private async handleLine(line: string, socket: net.Socket): Promise<void> {
+  private async handleLine(line: string, socket: net.Socket, signal: AbortSignal): Promise<void> {
     let id: unknown;
     try {
       if (Buffer.byteLength(line, 'utf8') > 32 * 1024) throw new Error('Request frame is too large.');
-      const message = JSON.parse(line) as { id?: unknown; token?: unknown; method?: unknown; params?: unknown };
+      const message = JSON.parse(line) as { id?: unknown; token?: unknown; method?: unknown; params?: unknown; reportProgress?: unknown };
       id = message.id;
       if (typeof message.token !== 'string' || !safeEqual(message.token, this.token)) throw new Error('Access denied.');
       if (typeof message.method !== 'string' || !message.params || typeof message.params !== 'object' || Array.isArray(message.params)) {
         throw new Error('Invalid request.');
       }
-      const result = await this.handle({ method: message.method, params: message.params as Record<string, unknown> });
+      if (message.method === 'download_to_local') socket.setTimeout(2 * 60 * 60_000);
+      const onProgress = message.reportProgress === true
+        ? (progress: AgentProgress): void => {
+            if (!this.disposed && !socket.destroyed) socket.write(`${JSON.stringify({ id, progress })}\n`);
+          }
+        : undefined;
+      const result = await this.handle({ method: message.method, params: message.params as Record<string, unknown>, signal, onProgress });
       if (!this.disposed && !socket.destroyed) socket.write(`${JSON.stringify({ id, result })}\n`);
     } catch (error) {
       if (!this.disposed && !socket.destroyed) socket.write(`${JSON.stringify({ id, error: error instanceof Error ? error.message : 'Request failed.' })}\n`);

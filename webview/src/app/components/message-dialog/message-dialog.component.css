@@ -1,0 +1,27 @@
+.message-backdrop { position: fixed; z-index: 40; inset: 0; display: grid; place-items: center; padding: 20px; background: color-mix(in srgb, var(--vscode-editor-background, #1e1e1e) 58%, transparent); backdrop-filter: blur(2px); }
+.message-dialog { display: flex; flex-direction: column; width: min(520px, 100%); max-height: min(84vh, 680px); padding: 24px; overflow: hidden; border: 1px solid var(--vscode-widget-border, var(--vscode-panel-border, #454545)); border-radius: 10px; background: var(--vscode-editor-background, #1e1e1e); color: var(--vscode-foreground, #cccccc); box-shadow: 0 20px 64px #0009; }
+.message-dialog.warning { border-top: 2px solid var(--vscode-editorWarning-foreground, #cca700); }
+.message-dialog.error { border-top: 2px solid var(--vscode-errorForeground, #f14c4c); }
+.message-dialog.information { border-top: 2px solid var(--vscode-focusBorder, #007fd4); }
+.message-icon { flex: 0 0 auto; margin: 0 auto 10px; color: var(--vscode-focusBorder, #007fd4); text-align: center; font-size: 30px; }
+.warning .message-icon { color: var(--vscode-editorWarning-foreground, #cca700); }
+.error .message-icon { color: var(--vscode-errorForeground, #f14c4c); }
+.message-dialog h2 { flex: 0 0 auto; margin: 0 0 14px; text-align: center; font-size: 17px; font-weight: 600; }
+.message-content { min-height: 0; overflow: auto; padding: 2px 4px; scrollbar-color: var(--vscode-scrollbarSlider-background) transparent; }
+.message-content p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; }
+.message-content .message-hint { margin-top: 12px; color: var(--vscode-descriptionForeground, #9d9d9d); }
+.message-table-scroll { max-height: min(42vh, 360px); margin-top: 16px; overflow: auto; border: 1px solid var(--vscode-panel-border, #454545); border-radius: 6px; scrollbar-color: var(--vscode-scrollbarSlider-background) transparent; }
+.message-table-scroll:focus-visible { outline: 1px solid var(--vscode-focusBorder, #007fd4); outline-offset: 2px; }
+.message-table { width: 100%; border-collapse: separate; border-spacing: 0; table-layout: fixed; font-size: 12px; }
+.message-table th { position: sticky; top: 0; z-index: 1; padding: 9px 10px; background: var(--vscode-sideBar-background, var(--vscode-editor-background, #1e1e1e)); color: var(--vscode-descriptionForeground, #9d9d9d); text-align: left; font-weight: 600; }
+.message-table td { width: 50%; padding: 8px 10px; border-top: 1px solid var(--vscode-panel-border, #454545); overflow-wrap: anywhere; vertical-align: top; }
+.message-table th + th, .message-table td + td { border-left: 1px solid var(--vscode-panel-border, #454545); }
+.message-table td[title] { cursor: default; }
+.message-actions { display: flex; flex: 0 0 auto; justify-content: flex-end; gap: 9px; margin-top: 22px; }
+.message-actions button { min-width: 92px; min-height: 32px; padding: 5px 13px; border: 1px solid var(--vscode-button-border, transparent); border-radius: 4px; background: var(--vscode-button-background, #0e639c); color: var(--vscode-button-foreground, #fff); font: inherit; cursor: pointer; transition: filter 120ms ease, box-shadow 120ms ease; }
+.message-actions button:hover { background: var(--vscode-button-hoverBackground, #1177bb); }
+.message-actions button.secondary { border-color: var(--vscode-button-border, var(--vscode-panel-border, #454545)); background: var(--vscode-button-secondaryBackground, #3a3d41); color: var(--vscode-button-secondaryForeground, #fff); }
+.message-actions button.secondary:hover { background: var(--vscode-button-secondaryHoverBackground, #45494e); }
+.message-actions button.danger { border-color: var(--vscode-errorForeground, #f14c4c); background: var(--vscode-errorForeground, #f14c4c); color: var(--vscode-button-foreground, #fff); }
+.message-actions button:focus-visible { outline: 1px solid var(--vscode-focusBorder, #007fd4); outline-offset: 2px; }
+@media (max-width: 480px) { .message-dialog { padding: 20px; } .message-actions { flex-wrap: wrap; } .message-actions button { flex: 1 1 40%; } }

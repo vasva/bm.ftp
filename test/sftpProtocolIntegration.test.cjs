@@ -29,17 +29,9 @@ const vscodeMock = {
     createStatusBarItem() { return { show() {}, hide() {}, dispose() {}, text: '', tooltip: '' }; },
     onDidChangeActiveTextEditor() { return { dispose() {} }; },
     createWebviewPanel() { return activePanel; },
-    async showWarningMessage(...args) {
-      warningPrompts.push(args);
-      const index = warningPrompts.length - 1;
-      warningStarted?.();
-      const answer = warningAnswers[index];
-      return typeof answer === 'function' ? answer(args) : answer;
-    },
     async showInputBox() { const answer = folderAnswer; folderAnswer = undefined; return answer; },
     async showTextDocument(document) { return document; },
     async openTextDocument(uri) { return uri; },
-    async showInformationMessage() {}
   },
   workspace: {
     get workspaceFolders() { return activePanel ? [{ uri: { fsPath: activePanel.workspaceRoot } }] : []; },
@@ -77,7 +69,21 @@ async function createHost(t, server) {
       html: '', cspSource: 'vscode-webview:',
       asWebviewUri(uri) { return uri; },
       onDidReceiveMessage(listener) { this.receive = listener; return { dispose() {} }; },
-      async postMessage(message) { this.messages.push(message); for (const listener of [...this.messageListeners]) listener(message); return true; },
+      async postMessage(message) {
+        this.messages.push(message);
+        for (const listener of [...this.messageListeners]) listener(message);
+        if (message.type === 'show-message') {
+          if (message.severity === 'warning') warningPrompts.push([message.message, { modal: true }, message.confirmLabel]);
+          warningStarted?.();
+          const answer = warningAnswers[warningPrompts.length - 1];
+          const respond = (value) => this.receive({
+            type: 'message-dialog-result', requestId: message.requestId,
+            confirmed: value === message.confirmLabel
+          });
+          Promise.resolve(typeof answer === 'function' ? answer([message.message]) : answer).then(respond);
+        }
+        return true;
+      },
       messages: [], messageListeners: new Set()
     },
     onDidDispose(listener) { this.disposeListener = listener; return { dispose() {} }; },
@@ -102,6 +108,8 @@ async function createHost(t, server) {
   CommanderPanel.createOrShow(context);
   const host = CommanderPanel.current;
   host.localPath = workspaceRoot;
+  activePanel.webview.receive({ type: 'ready' });
+  await host.operationQueue.enqueue(async () => undefined);
   t.after(async () => {
     activePanel.disposeListener?.();
     readonly.dispose();
@@ -133,6 +141,22 @@ async function startFixture(t, options = {}) {
   t.after(async () => { await server.close(); await fs.rm(root, { recursive: true, force: true }); });
   return server;
 }
+
+test('agent download transfers exact bytes through a real SFTP client', async (t) => {
+  const server = await startFixture(t);
+  const content = Buffer.from([0, 1, 2, 254, 255]);
+  await fs.writeFile(server.diskPath('/home/tester/agent.bin'), content);
+  const { host, workspaceRoot } = await createHost(t, server);
+  warningAnswers.push('Trust key and connect');
+  await host.connect(profile(server), server.password);
+  const root = await fs.realpath(workspaceRoot);
+  const sessionId = host.agentSessionId;
+  await host.grantAgentAccess('/', root, sessionId);
+  host.showMessageDialog = async () => true;
+  const result = await host.handleAgentRequest({ method: 'download_to_local', params: { sessionId, paths: ['/home/tester/agent.bin'], destination: root } });
+  assert.deepEqual(result.paths, [path.join(root, 'agent.bin')]);
+  assert.deepEqual(await fs.readFile(result.paths[0]), content);
+});
 
 test('real SFTP host rejects an untrusted key before auth, then browses home, views, mkdirs, and copies exact trees', async (t) => {
   const server = await startFixture(t);

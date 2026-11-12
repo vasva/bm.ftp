@@ -1,16 +1,23 @@
 import { AfterViewInit, Component, ElementRef, EventEmitter, Input, OnDestroy, Output, ViewChild } from '@angular/core';
 
+export type MessageDialogSeverity = 'info' | 'warning' | 'error';
+export interface MessageDialogTableRow { originalName: string; newName: string; }
+
 @Component({
-  selector: 'bm-confirmation-dialog',
+  selector: 'bm-message-dialog',
   standalone: true,
-  templateUrl: './confirmation-dialog.component.html',
-  styleUrl: './confirmation-dialog.component.css'
+  templateUrl: './message-dialog.component.html',
+  styleUrl: './message-dialog.component.css'
 })
-export class ConfirmationDialogComponent implements AfterViewInit, OnDestroy {
-  @Input() title = 'Confirm action';
+export class MessageDialogComponent implements AfterViewInit, OnDestroy {
+  @Input() title = 'Message';
   @Input() message = '';
-  @Input() cancelLabel = 'Cancel';
-  @Input() confirmLabel = 'Confirm';
+  @Input() hint = '';
+  @Input() severity: MessageDialogSeverity = 'info';
+  @Input() cancelLabel = '';
+  @Input() confirmLabel = 'OK';
+  @Input() confirmTone: 'primary' | 'danger' = 'primary';
+  @Input() tableRows: MessageDialogTableRow[] = [];
   @Output() confirmed = new EventEmitter<void>();
   @Output() cancelled = new EventEmitter<void>();
   @ViewChild('cancelButton') private cancelButton?: ElementRef<HTMLButtonElement>;
@@ -19,7 +26,7 @@ export class ConfirmationDialogComponent implements AfterViewInit, OnDestroy {
 
   ngAfterViewInit(): void {
     this.previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
-    this.cancelButton?.nativeElement.focus();
+    (this.cancelButton ?? this.confirmButton)?.nativeElement.focus();
   }
 
   ngOnDestroy(): void {
@@ -30,15 +37,21 @@ export class ConfirmationDialogComponent implements AfterViewInit, OnDestroy {
     event.stopPropagation();
     if (event.key === 'Escape') {
       event.preventDefault();
-      this.cancelled.emit();
+      if (this.cancelLabel) this.cancelled.emit();
+      else this.confirmed.emit();
       return;
     }
     if (event.key === 'Tab') {
       event.preventDefault();
       const cancel = this.cancelButton?.nativeElement;
       const confirm = this.confirmButton?.nativeElement;
-      if (document.activeElement === cancel) confirm?.focus();
-      else cancel?.focus();
+      if (!cancel) {
+        confirm?.focus();
+      } else if (event.shiftKey ? document.activeElement === cancel : document.activeElement === confirm) {
+        confirm?.focus();
+      } else {
+        cancel.focus();
+      }
     }
   }
 }
