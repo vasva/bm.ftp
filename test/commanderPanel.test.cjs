@@ -184,8 +184,6 @@ const vscodeMock = {
     activeTextEditor: undefined,
     createStatusBarItem() { return { show() {}, hide() {}, dispose() {} }; },
     onDidChangeActiveTextEditor() { return { dispose() {} }; },
-    async showWarningMessage(...args) { warningCalls.push(args); warningStarted?.(); return nextWarning; },
-    async showInformationMessage() {},
     async showInputBox() { folderPromptStarted?.(); return folderPrompt; },
     async showTextDocument(document) { return document; }
   },
@@ -257,8 +255,20 @@ async function createPanel(t, initialState = {}) {
     webview: {
       html: '', cspSource: 'vscode-webview:',
       asWebviewUri(uri) { return uri; },
-      onDidReceiveMessage(listener) { receive = listener; return { dispose() {} }; },
-      async postMessage(message) { messages.push(message); return true; }
+      onDidReceiveMessage(listener) { receive = listener; this.receive = listener; return { dispose() {} }; },
+      async postMessage(message) {
+        messages.push(message);
+        if (message.type === 'show-message') {
+          if (message.severity === 'warning') {
+            warningCalls.push([message.message, { modal: true }, message.confirmLabel]);
+            warningStarted?.();
+          }
+          const respond = (answer) => receive({ type: 'message-dialog-result', requestId: message.requestId, confirmed: answer === message.confirmLabel });
+          if (nextWarning && typeof nextWarning.then === 'function') nextWarning.then(respond);
+          else queueMicrotask(() => respond(nextWarning));
+        }
+        return true;
+      }
     },
     onDidDispose(listener) { dispose = listener; return { dispose() {} }; },
     reveal() {}
@@ -283,6 +293,8 @@ async function createPanel(t, initialState = {}) {
     await instance.operationQueue.enqueue(async () => undefined);
     await new Promise((resolve) => setImmediate(resolve));
   }
+  receive({ type: 'ready' });
+  await instance.operationQueue.enqueue(async () => undefined);
   return { instance, context, client: clients.at(-1), messages, send, warningCalls, localDeleteCalls, globalState, storedSecrets,
     setWarning: (answer) => { nextWarning = answer; }, dispose: () => dispose?.() };
 }
@@ -540,21 +552,384 @@ test('FTP Copy Path preserves literal escapes and encodes special characters and
   assert.equal(decodeURIComponent(new URL(clipboardText).pathname), `/${name}`);
 });
 
-test('FTP downloads reject case and Unicode normalization collisions on case-insensitive filesystems', {
-  skip: process.platform !== 'darwin' && process.platform !== 'win32'
-}, async (t) => {
+async function requireCaseInsensitiveWorkspace(t) {
+  const probe = path.join(workspaceRoot, 'BmFtpProbe');
+  await fs.writeFile(probe, '');
+  const insensitive = await fs.stat(path.join(workspaceRoot, 'bmftpprobe')).then(() => true, () => false);
+  await fs.unlink(probe);
+  if (!insensitive) t.skip('The test workspace is case-sensitive.');
+  return insensitive;
+}
+
+test('FTP downloads warn, preserve and report filesystem-equivalent names', async (t) => {
   const host = await createPanel(t);
+  if (!(await requireCaseInsensitiveWorkspace(t))) return;
   const entries = ['Résumé.txt', 'Re\u0301sume\u0301.txt'].map((name) => ({ name, size: 1, isFile: true, isDirectory: false }));
   host.client.entries.set('/', entries);
   host.client.remoteFiles.set('/Résumé.txt', 'a');
   host.client.remoteFiles.set('/Re\u0301sume\u0301.txt', 'b');
   await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  nextWarning = 'Continue';
 
   await host.send({ type: 'copy', source: 'remote', paths: ['/Résumé.txt', '/Re\u0301sume\u0301.txt'] });
 
+  assert.equal(host.client.operations.filter((operation) => operation.startsWith('download:')).length, 2);
+  assert.ok(warningCalls.some((call) => /cannot preserve all selected names/i.test(call[0])));
+  const result = host.messages.find((message) => message.type === 'copy-renamed');
+  assert.match(result.message, /destination filesystem cannot distinguish/i);
+  assert.equal(result.renamedItems.length, 1);
+  assert.ok(result.renamedItems[0].originalName);
+  assert.ok(result.renamedItems[0].newName);
+  assert.notEqual(result.renamedItems[0].originalName, result.renamedItems[0].newName);
+  const files = await fs.readdir(workspaceRoot);
+  assert.equal(files.length, 2);
+  assert.deepEqual((await Promise.all(files.map((name) => fs.readFile(path.join(workspaceRoot, name), 'utf8')))).sort(), ['a', 'b']);
+});
+
+test('FTP download cancels when renamed names are declined', async (t) => {
+  const host = await createPanel(t);
+  if (!(await requireCaseInsensitiveWorkspace(t))) return;
+  host.client.entries.set('/', ['A.txt', 'a.txt'].map((name) => ({ name, size: 1, isFile: true, isDirectory: false })));
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  nextWarning = undefined;
+  await host.send({ type: 'copy', source: 'remote', paths: ['/A.txt', '/a.txt'] });
   assert.equal(host.client.operations.some((operation) => operation.startsWith('download:')), false);
-  assert.ok(host.messages.some((message) => message.type === 'error' && /overwrite each other/i.test(message.error)));
+  assert.ok(host.messages.some((message) => message.transfer === 'Copy cancelled.'));
+  const prompt = host.messages.findIndex((message) => message.type === 'show-message' && message.title === 'Some file names will change');
+  assert.ok(host.messages.some((message) => message.type === 'copy-preparation' && message.preparation?.phase === 'Planning destination names'));
+  assert.equal(host.messages[prompt - 1].type, 'copy-preparation');
+  assert.equal(host.messages[prompt - 1].preparation, null);
+  assert.equal(host.messages.filter((message) => message.type === 'copy-preparation').at(-1).preparation, null);
   assert.deepEqual(await fs.readdir(workspaceRoot), []);
+});
+
+test('partial download reports only renamed items that completed', async (t) => {
+  const host = await createPanel(t);
+  if (!(await requireCaseInsensitiveWorkspace(t))) return;
+  const names = ['A.txt', 'a.txt', 'z.txt'];
+  host.client.entries.set('/', names.map((name) => ({ name, size: 1, isFile: true, isDirectory: false })));
+  for (const name of names) host.client.remoteFiles.set(`/${name}`, name[0]);
+  const download = host.client.downloadTo.bind(host.client);
+  host.client.downloadTo = async (destination, remotePath) => {
+    if (remotePath === '/z.txt') throw new Error('simulated failure');
+    return download(destination, remotePath);
+  };
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  nextWarning = 'Continue';
+  await host.send({ type: 'copy', source: 'remote', paths: names.map((name) => `/${name}`) });
+  const error = host.messages.find((message) => message.type === 'error' && message.operation === 'copy');
+  assert.match(error.error, /Copy stopped after 2 of 3 items/);
+  assert.match(error.error, /a\.txt → a \(1\)\.txt/);
+  assert.doesNotMatch(error.error, /z\.txt →/);
+  assert.equal(host.messages.some((message) => message.type === 'copy-renamed'), false);
+});
+
+test('agent downloads require approval, preserve existing files, and return canonical local paths', async (t) => {
+  const host = await createPanel(t);
+  const root = await fs.realpath(workspaceRoot);
+  host.client.entries.set('/', [{ name: 'folder', size: 0, isDirectory: true, isFile: false }]);
+  host.client.entries.set('/folder', [{ name: 'a.txt', size: 4, isDirectory: false, isFile: true }]);
+  host.client.remoteFiles.set('/folder/a.txt', 'text');
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  CommanderPanel.current = host.instance;
+  const sessionId = host.instance.agentSessionId;
+  await host.instance.grantAgentAccess('/', root, sessionId);
+  const request = (paths, destination = root, signal, onProgress) => host.instance.handleAgentRequest({ method: 'download_to_local', params: { sessionId, paths, destination }, signal, onProgress });
+  const dialogs = [];
+  host.instance.showMessageDialog = async (options) => { dialogs.push(options); return false; };
+  assert.equal((await request(['/folder'])).cancelled, true);
+  assert.equal(host.client.operations.some((operation) => operation.startsWith('download:')), false);
+  await assert.rejects(request(['/folder'], path.dirname(root)), /outside the granted local root/i);
+  await assert.rejects(request(['/../folder']), /outside the granted FTP root/i);
+  const outsideLink = path.join(root, 'link');
+  await fs.symlink(os.tmpdir(), outsideLink, 'dir');
+  await assert.rejects(request(['/folder'], outsideLink), /symbolic link/i);
+  host.instance.showMessageDialog = async (options) => { dialogs.push(options); return true; };
+  const progressUpdates = [];
+  const result = await request(['/folder'], root, undefined, (progress) => progressUpdates.push(progress));
+  assert.equal(await fs.readFile(path.join(root, 'folder', 'a.txt'), 'utf8'), 'text');
+  assert.deepEqual(result.paths, [path.join(root, 'folder'), path.join(root, 'folder', 'a.txt')]);
+  assert.deepEqual(dialogs.at(-1).tableRows, [
+    { originalName: '/folder/', newName: path.join(root, 'folder/') },
+    { originalName: '/folder/a.txt', newName: path.join(root, 'folder', 'a.txt') }
+  ]);
+  for (const phase of ['Scanning files', 'Planning destination names', 'Checking destination']) {
+    assert.ok(host.messages.some((message) => message.type === 'copy-preparation' && message.preparation?.phase === phase));
+  }
+  const progress = host.messages.filter((message) => message.type === 'copy-progress').map((message) => message.progress);
+  assert.ok(progress.some((item) => item?.direction === 'download' && item.phase === 'verify' && item.verified === 4));
+  assert.equal(progress.at(-1), null);
+  const completion = host.messages.find((message) => message.type === 'copy-renamed');
+  assert.match(completion.message, /Copied 2 items/);
+  assert.deepEqual(completion.renamedItems, []);
+  for (const phase of ['awaiting-confirmation', 'scanning', 'planning', 'checking-destination', 'downloading', 'verifying', 'complete']) {
+    assert.ok(progressUpdates.some((progress) => progress.phase === phase), `missing MCP progress phase: ${phase}`);
+  }
+  host.instance.showMessageDialog = async (options) => options.title === 'Prepare agent download?';
+  assert.equal((await request(['/folder'])).cancelled, true);
+  assert.equal(await fs.readFile(path.join(root, 'folder', 'a.txt'), 'utf8'), 'text');
+  host.instance.revokeAgentAccess();
+  await assert.rejects(request(['/folder']), /revoked/i);
+});
+
+test('agent download refuses remote symlinks and failed size validation', async (t) => {
+  const host = await createPanel(t);
+  const root = await fs.realpath(workspaceRoot);
+  host.client.entries.set('/', [
+    { name: 'link', size: 0, isDirectory: false, isFile: true, isSymbolicLink: true },
+    { name: 'short.txt', size: 10, isDirectory: false, isFile: true }
+  ]);
+  host.client.remoteFiles.set('/short.txt', 'short');
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  CommanderPanel.current = host.instance;
+  const sessionId = host.instance.agentSessionId;
+  await host.instance.grantAgentAccess('/', root, sessionId);
+  host.instance.showMessageDialog = async () => true;
+  const request = (remotePath) => host.instance.handleAgentRequest({ method: 'download_to_local', params: { sessionId, paths: [remotePath], destination: root } });
+  await assert.rejects(request('/link'), /symbolic link/i);
+  await assert.rejects(request('/short.txt'), /validation failed/i);
+  assert.deepEqual((await fs.readdir(root)).filter((name) => name.startsWith('.bmftp-') || name === 'short.txt'), []);
+});
+
+test('agent download asks to replace existing files and allows cancellation or confirmed replacement', async (t) => {
+  const host = await createPanel(t);
+  const root = await fs.realpath(workspaceRoot);
+  await fs.mkdir(path.join(root, 'site'));
+  await fs.writeFile(path.join(root, 'site', 'index.php'), 'old');
+  host.client.entries.set('/', [{ name: 'site', size: 0, isDirectory: true, isFile: false }]);
+  host.client.entries.set('/site', [{ name: 'index.php', size: 3, isDirectory: false, isFile: true }]);
+  host.client.remoteFiles.set('/site/index.php', 'new');
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  CommanderPanel.current = host.instance;
+  const sessionId = host.instance.agentSessionId;
+  await host.instance.grantAgentAccess('/', root, sessionId);
+  const dialogs = [];
+  host.instance.showMessageDialog = async (options) => { dialogs.push(options); return options.title !== 'Replace existing files?'; };
+  const request = () => host.instance.handleAgentRequest({ method: 'download_to_local', params: { sessionId, paths: ['/site'], destination: root } });
+  assert.equal((await request()).cancelled, true);
+  assert.equal(await fs.readFile(path.join(root, 'site', 'index.php'), 'utf8'), 'old');
+  assert.match(dialogs.at(-1).message, /index\.php/);
+  assert.equal(dialogs.at(-1).cancelLabel, 'Cancel');
+  assert.equal(dialogs.at(-1).confirmLabel, 'Replace');
+  host.instance.showMessageDialog = async (options) => { dialogs.push(options); return true; };
+  const result = await request();
+  assert.equal(await fs.readFile(path.join(root, 'site', 'index.php'), 'utf8'), 'new');
+  assert.equal(result.completedCount, 2);
+  assert.equal(result.totalCount, 2);
+  assert.equal(result.pathsTruncated, false);
+  host.instance.showMessageDialog = async (options) => {
+    if (options.title === 'Confirm agent download') await fs.writeFile(path.join(root, 'site', 'index.php'), 'changed after confirmation');
+    return true;
+  };
+  await assert.rejects(request(), /Destination changed after confirmation/);
+  assert.equal(await fs.readFile(path.join(root, 'site', 'index.php'), 'utf8'), 'changed after confirmation');
+});
+
+test('agent download reports partial failure to the panel and caller after replacement', async (t) => {
+  const host = await createPanel(t);
+  const root = await fs.realpath(workspaceRoot);
+  await fs.mkdir(path.join(root, 'site'));
+  await fs.writeFile(path.join(root, 'site', 'a.txt'), 'old');
+  host.client.entries.set('/', [{ name: 'site', size: 0, isDirectory: true, isFile: false }]);
+  host.client.entries.set('/site', ['a.txt', 'b.txt'].map((name) => ({ name, size: 3, isDirectory: false, isFile: true })));
+  host.client.remoteFiles.set('/site/a.txt', 'new');
+  const download = host.client.downloadTo.bind(host.client);
+  host.client.downloadTo = async (stream, remotePath) => { if (remotePath.endsWith('/b.txt')) throw new Error('simulated transfer failure'); return download(stream, remotePath); };
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  CommanderPanel.current = host.instance;
+  const sessionId = host.instance.agentSessionId;
+  await host.instance.grantAgentAccess('/', root, sessionId);
+  host.instance.showMessageDialog = async () => true;
+  await assert.rejects(host.instance.handleAgentRequest({ method: 'download_to_local', params: { sessionId, paths: ['/site'], destination: root } }), (error) => {
+    assert.match(error.message, /simulated transfer failure/);
+    assert.match(error.message, /Completed 2 paths of 3; 1 remaining/);
+    assert.ok(error.message.includes(path.join(root, 'site', 'a.txt')));
+    return true;
+  });
+  assert.equal(await fs.readFile(path.join(root, 'site', 'a.txt'), 'utf8'), 'new');
+  const shown = host.messages.find((message) => message.type === 'error' && message.operation === 'copy');
+  assert.match(shown.error, /Completed 2 paths of 3; 1 remaining/);
+  assert.equal(host.messages.filter((message) => message.type === 'copy-progress').at(-1).progress, null);
+});
+
+test('background agent copy survives caller disconnect and reports completion', async (t) => {
+  const host = await createPanel(t);
+  const root = await fs.realpath(workspaceRoot);
+  host.client.entries.set('/', [{ name: 'a.txt', size: 3, isDirectory: false, isFile: true }]);
+  host.client.remoteFiles.set('/a.txt', 'new');
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  CommanderPanel.current = host.instance;
+  const sessionId = host.instance.agentSessionId;
+  await host.instance.grantAgentAccess('/', root, sessionId);
+  let confirm;
+  host.instance.showMessageDialog = async () => new Promise((resolve) => { confirm = resolve; });
+  const caller = new AbortController();
+  const start = await host.instance.handleAgentRequest({ method: 'start_copy_to_local', params: { sessionId, paths: ['/a.txt'], destination: root }, signal: caller.signal });
+  assert.equal(start.status, 'queued');
+  caller.abort();
+  while (!confirm) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal((await host.instance.handleAgentRequest({ method: 'get_copy_status', params: { sessionId, jobId: start.jobId } })).status, 'running');
+  host.instance.showMessageDialog = async () => true;
+  confirm(true);
+  let status;
+  do { await new Promise((resolve) => setImmediate(resolve)); status = await host.instance.handleAgentRequest({ method: 'get_copy_status', params: { sessionId, jobId: start.jobId } }); } while (status.status === 'queued' || status.status === 'running');
+  assert.equal(status.status, 'completed');
+  assert.equal(status.result.completedCount, 1);
+  assert.equal(await fs.readFile(path.join(root, 'a.txt'), 'utf8'), 'new');
+});
+
+test('background agent copy cancellation retains partial details and surfaces error', async (t) => {
+  const host = await createPanel(t);
+  const root = await fs.realpath(workspaceRoot);
+  host.client.entries.set('/', ['a.txt', 'b.txt'].map((name) => ({ name, size: 1, isDirectory: false, isFile: true })));
+  host.client.remoteFiles.set('/a.txt', 'a');
+  const download = host.client.downloadTo.bind(host.client);
+  let release;
+  host.client.downloadTo = async (stream, remotePath) => {
+    if (remotePath === '/b.txt') return new Promise((resolve, reject) => { release = () => reject(new Error('transfer aborted')); });
+    return download(stream, remotePath);
+  };
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  CommanderPanel.current = host.instance;
+  const sessionId = host.instance.agentSessionId;
+  await host.instance.grantAgentAccess('/', root, sessionId);
+  host.instance.showMessageDialog = async () => true;
+  const start = await host.instance.handleAgentRequest({ method: 'start_copy_to_local', params: { sessionId, paths: ['/a.txt', '/b.txt'], destination: root } });
+  while (!release) await new Promise((resolve) => setImmediate(resolve));
+  const cancellation = await host.instance.handleAgentRequest({ method: 'cancel_copy', params: { sessionId, jobId: start.jobId } });
+  assert.equal(cancellation.cancellationRequested, true);
+  release();
+  let status;
+  do { await new Promise((resolve) => setImmediate(resolve)); status = await host.instance.handleAgentRequest({ method: 'get_copy_status', params: { sessionId, jobId: start.jobId } }); } while (status.status === 'queued' || status.status === 'running');
+  assert.equal(status.status, 'cancelled');
+  assert.match(status.error, /Completed 1 paths of 2; 1 remaining/);
+  assert.ok(status.error.includes(path.join(root, 'a.txt')));
+  assert.ok(host.messages.some((message) => message.type === 'error' && /Completed 1 paths of 2/.test(message.error)));
+});
+
+test('agent downloads a folder with more than 1000 entries and bounds its response', async (t) => {
+  const host = await createPanel(t);
+  const root = await fs.realpath(workspaceRoot);
+  host.client.entries.set('/', [{ name: 'large', size: 0, isDirectory: true, isFile: false }]);
+  const entries = Array.from({ length: 1001 }, (_, i) => ({ name: `f${i}.txt`, size: 1, isDirectory: false, isFile: true }));
+  host.client.entries.set('/large', entries);
+  for (const entry of entries) host.client.remoteFiles.set(`/large/${entry.name}`, 'x');
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  CommanderPanel.current = host.instance;
+  const sessionId = host.instance.agentSessionId;
+  await host.instance.grantAgentAccess('/', root, sessionId);
+  const dialogs = [];
+  host.instance.showMessageDialog = async (options) => { dialogs.push(options); return dialogs.length !== 2; };
+  const declined = await host.instance.handleAgentRequest({ method: 'download_to_local', params: { sessionId, paths: ['/large'], destination: root } });
+  assert.equal(declined.cancelled, true);
+  assert.deepEqual(await fs.readdir(root), []);
+  dialogs.length = 0;
+  host.instance.showMessageDialog = async (options) => { dialogs.push(options); return true; };
+  const result = await host.instance.handleAgentRequest({ method: 'download_to_local', params: { sessionId, paths: ['/large'], destination: root } });
+  assert.equal(dialogs.length, 2);
+  assert.match(dialogs[1].message, /1002 items/);
+  assert.equal(dialogs[1].tableRows.length, 1002);
+  assert.deepEqual(dialogs[1].tableRows[0], { originalName: '/large/', newName: path.join(root, 'large/') });
+  assert.deepEqual(dialogs[1].tableRows.at(-1), { originalName: '/large/f1000.txt', newName: path.join(root, 'large', 'f1000.txt') });
+  assert.equal(result.completedCount, 1002);
+  assert.equal(result.paths.length, 100);
+  assert.equal(result.pathsTruncated, true);
+  assert.equal((await fs.readdir(path.join(root, 'large'))).length, 1001);
+  assert.equal(await fs.readFile(path.join(root, 'large', 'f1000.txt'), 'utf8'), 'x');
+});
+
+test('agent download cancellation during scanning prevents confirmation and copying', async (t) => {
+  const host = await createPanel(t);
+  const root = await fs.realpath(workspaceRoot);
+  host.client.entries.set('/', [{ name: 'large', size: 0, isDirectory: true, isFile: false }]);
+  host.client.entries.set('/large', [{ name: 'a.txt', size: 1, isDirectory: false, isFile: true }]);
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  CommanderPanel.current = host.instance;
+  const sessionId = host.instance.agentSessionId;
+  await host.instance.grantAgentAccess('/', root, sessionId);
+  const abort = new AbortController();
+  let dialogs = 0;
+  host.instance.showMessageDialog = async () => { dialogs++; return true; };
+  const list = host.client.list.bind(host.client);
+  host.client.list = async (remotePath) => { const result = await list(remotePath); if (remotePath === '/large') abort.abort(); return result; };
+  await assert.rejects(host.instance.handleAgentRequest({ method: 'download_to_local', params: { sessionId, paths: ['/large'], destination: root }, signal: abort.signal }), /cancelled/i);
+  assert.equal(dialogs, 1);
+  assert.equal(host.messages.filter((message) => message.type === 'copy-preparation').at(-1).preparation, null);
+  assert.equal(host.messages.some((message) => message.type === 'copy-renamed'), false);
+  assert.deepEqual(await fs.readdir(root), []);
+});
+
+test('agent download accepts more than 100 selected paths', async (t) => {
+  const host = await createPanel(t);
+  const root = await fs.realpath(workspaceRoot);
+  const entries = Array.from({ length: 101 }, (_, i) => ({ name: `d${i}`, size: 0, isDirectory: true, isFile: false }));
+  host.client.entries.set('/', entries);
+  for (const entry of entries) host.client.entries.set(`/${entry.name}`, []);
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  CommanderPanel.current = host.instance;
+  const sessionId = host.instance.agentSessionId;
+  await host.instance.grantAgentAccess('/', root, sessionId);
+  const dialogs = [];
+  host.instance.showMessageDialog = async (options) => { dialogs.push(options); return dialogs.length === 1; };
+  const result = await host.instance.handleAgentRequest({ method: 'download_to_local', params: { sessionId, paths: entries.map((entry) => `/${entry.name}`), destination: root } });
+  assert.equal(result.cancelled, true);
+  assert.match(dialogs[0].message, /Sources \(101\)/);
+  assert.match(dialogs[1].message, /101 items/);
+  assert.equal(dialogs[1].tableRows.length, 101);
+  assert.deepEqual(await fs.readdir(root), []);
+});
+
+test('agent scan checks symbolic links after more than 100000 items', async (t) => {
+  const host = await createPanel(t);
+  const root = await fs.realpath(workspaceRoot);
+  host.client.entries.set('/', [{ name: 'large', size: 0, isDirectory: true, isFile: false }]);
+  const entries = Array.from({ length: 100000 }, (_, i) => ({ name: `f${i}`, size: 1, isDirectory: false, isFile: true }));
+  entries.push({ name: 'link', size: 0, isDirectory: false, isFile: true, isSymbolicLink: true });
+  host.client.entries.set('/large', entries);
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  CommanderPanel.current = host.instance;
+  const sessionId = host.instance.agentSessionId;
+  await host.instance.grantAgentAccess('/', root, sessionId);
+  host.instance.showMessageDialog = async () => true;
+  await assert.rejects(host.instance.handleAgentRequest({ method: 'download_to_local', params: { sessionId, paths: ['/large'], destination: root } }), /symbolic link/i);
+  assert.deepEqual(await fs.readdir(root), []);
+});
+
+test('agent download cancellation aborts an active transfer and cleans the staging file', async (t) => {
+  const host = await createPanel(t);
+  const root = await fs.realpath(workspaceRoot);
+  host.client.entries.set('/', [{ name: 'a.txt', size: 4, isDirectory: false, isFile: true }]);
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  CommanderPanel.current = host.instance;
+  const sessionId = host.instance.agentSessionId;
+  await host.instance.grantAgentAccess('/', root, sessionId);
+  host.instance.showMessageDialog = async () => true;
+  const abort = new AbortController();
+  host.client.downloadTo = async (stream) => { stream.write('part'); abort.abort(); throw new Error('transfer aborted'); };
+  await assert.rejects(host.instance.handleAgentRequest({ method: 'download_to_local', params: { sessionId, paths: ['/a.txt'], destination: root }, signal: abort.signal }), /aborted|cancelled/i);
+  assert.equal(host.client.closed, true);
+  assert.equal(host.messages.filter((message) => message.type === 'copy-progress').at(-1).progress, null);
+  assert.equal(host.messages.some((message) => message.type === 'copy-renamed'), false);
+  assert.deepEqual((await fs.readdir(root)).filter((name) => name.startsWith('.bmftp-') || name === 'a.txt'), []);
+});
+
+test('agent download completion includes renamed paths', async (t) => {
+  const host = await createPanel(t);
+  if (!(await requireCaseInsensitiveWorkspace(t))) return;
+  const root = await fs.realpath(workspaceRoot);
+  const entries = ['A.txt', 'a.txt'].map((name) => ({ name, size: 1, isDirectory: false, isFile: true }));
+  host.client.entries.set('/', entries);
+  for (const entry of entries) host.client.remoteFiles.set(`/${entry.name}`, 'x');
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  CommanderPanel.current = host.instance;
+  const sessionId = host.instance.agentSessionId;
+  await host.instance.grantAgentAccess('/', root, sessionId);
+  host.instance.showMessageDialog = async () => true;
+  await host.instance.handleAgentRequest({ method: 'download_to_local', params: { sessionId, paths: ['/A.txt', '/a.txt'], destination: root } });
+  const completion = host.messages.find((message) => message.type === 'copy-renamed');
+  assert.match(completion.message, /names were changed/);
+  assert.equal(completion.renamedItems.length, 1);
+  assert.notEqual(completion.renamedItems[0].originalName, completion.renamedItems[0].newName);
 });
 
 test('host MCP access enforces granted-root, session, sensitive-file, binary, and revocation policies', async (t) => {
@@ -594,7 +969,11 @@ test('granting MCP access opens the panel if none is open', async (t) => {
   const host = await createPanel(t);
   CommanderPanel.current = undefined;
   let created = 0;
-  vscodeMock.window.createWebviewPanel = () => { created++; return host.instance.panel; };
+  vscodeMock.window.createWebviewPanel = () => {
+    created++;
+    queueMicrotask(() => host.instance.panel.webview.receive({ type: 'ready' }));
+    return host.instance.panel;
+  };
   t.after(() => { CommanderPanel.close(); delete vscodeMock.window.createWebviewPanel; });
   host.setWarning('Grant agent access');
   await CommanderPanel.enableAgentAccess(host.context);
@@ -620,6 +999,8 @@ test('offline MCP grant authorizes both roots and FTP works after connecting', a
   assert.equal(session.remoteAccessGranted, true);
   assert.ok(session.capabilities.includes('list_local_directory'));
   assert.equal(session.capabilities.includes('list_directory'), true);
+  assert.equal(host.messages.some((message) => message.type === 'show-message' && message.title === 'Agent access granted'), false);
+  assert.equal(host.messages.filter((message) => message.type === 'agent-access').at(-1).agentAccessActive, true);
   assert.match(host.warningCalls.at(-1)[0], /FTP root '\/' on any server connected later/);
   assert.ok((await request('list_local_directory')).entries.some((entry) => entry.name === 'local.txt'));
   assert.equal((await request('read_local_file', { path: path.join(host.instance.localPath, 'local.txt') })).text, 'local text');
@@ -634,6 +1015,8 @@ test('offline MCP grant authorizes both roots and FTP works after connecting', a
   assert.ok((await request('list_local_directory')).entries.some((entry) => entry.name === 'local.txt'));
   await CommanderPanel.enableAgentAccess(host.context);
   assert.equal((await request('get_session')).remoteAccessGranted, true);
+  assert.equal(host.messages.some((message) => message.type === 'show-message' && message.title === 'Agent access granted'), false);
+  assert.equal(host.messages.filter((message) => message.type === 'agent-access').at(-1).agentAccessActive, true);
   assert.deepEqual((await request('list_directory', { path: '/' })).entries, []);
 });
 
@@ -867,6 +1250,33 @@ test('remote MCP rejects an in-flight listing when the FTP connection changes', 
   host.instance.connectionRevision++;
   release();
   await assert.rejects(pending, /FTP connection changed/i);
+});
+
+test('copy preparation reports phases and closes before transfer', async (t) => {
+  const host = await createPanel(t);
+  const source = path.join(workspaceRoot, 'report.txt');
+  await fs.writeFile(source, 'content');
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  await host.send({ type: 'copy', source: 'local', path: source });
+
+  const updates = host.messages.filter((message) => message.type === 'copy-preparation');
+  assert.ok(updates.some(({ preparation }) => preparation?.phase === 'Scanning files' && preparation.name === 'report.txt' && preparation.count === 1));
+  assert.ok(updates.some(({ preparation }) => preparation?.phase === 'Checking destination' && preparation.count === 1 && preparation.total === 1));
+  assert.equal(updates.at(-1).preparation, null);
+  const firstTransfer = host.messages.findIndex((message) => message.type === 'copy-progress' && message.progress);
+  assert.equal(host.messages[firstTransfer - 1].type, 'copy-preparation');
+  assert.equal(host.messages[firstTransfer - 1].preparation, null);
+});
+
+test('copy preparation closes on scan failure', async (t) => {
+  const host = await createPanel(t);
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  await host.send({ type: 'copy', source: 'local', path: path.join(workspaceRoot, 'missing.txt') });
+  const updates = host.messages.filter((message) => message.type === 'copy-preparation');
+  assert.ok(updates.some(({ preparation }) => preparation?.phase === 'Scanning files'));
+  assert.equal(updates.at(-1).preparation, null);
+  assert.ok(host.messages.some((message) => message.type === 'error' && message.operation === 'copy'));
+  assert.equal(host.messages.some((message) => message.type === 'copy-progress' && message.progress), false);
 });
 
 test('local-to-FTP copy reports transfer and validation progress before completing', async (t) => {

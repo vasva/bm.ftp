@@ -17,19 +17,19 @@ export function activate(context: vscode.ExtensionContext): void {
       await CommanderPanel.enableAgentAccess(context);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Could not enable agent access.';
-      void vscode.window.showErrorMessage(message);
+      CommanderPanel.showMessage(context, { title: 'Could not enable agent access', message, severity: 'error' });
     }
   });
   const revokeAgentAccess = vscode.commands.registerCommand('bmFtp.revokeAgentAccess', () => {
     CommanderPanel.revokeAgentAccess();
-    void vscode.window.showInformationMessage('FTP and local agent access revoked.');
+    CommanderPanel.showMessage(context, { title: 'Agent access revoked', message: 'FTP and local agent access revoked.', severity: 'info' });
   });
   const copyCodexConfiguration = vscode.commands.registerCommand('bmFtp.copyCodexConfiguration', async () => {
     try {
       await CommanderPanel.copyCodexConfiguration(context);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Could not prepare the Codex MCP configuration.';
-      void vscode.window.showErrorMessage(message);
+      CommanderPanel.showMessage(context, { title: 'Could not prepare Codex configuration', message, severity: 'error' });
     }
   });
   const agentProvider = vscode.lm.registerMcpServerDefinitionProvider('bm.ftp.agents', {

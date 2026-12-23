@@ -129,11 +129,12 @@ export function getSafeDownloadTarget(localDirectory: string, remotePath: string
   return { name, path: target };
 }
 
-export async function downloadAtomically(target: string, download: (stagingPath: string) => Promise<unknown>): Promise<void> {
+export async function downloadAtomically(target: string, download: (stagingPath: string) => Promise<unknown>, replace = true): Promise<void> {
   const staging = path.join(path.dirname(target), `.bmftp-${randomBytes(12).toString('hex')}.part`);
   try {
     await download(staging);
-    await fs.rename(staging, target);
+    if (replace) await fs.rename(staging, target);
+    else await fs.link(staging, target);
   } finally {
     await fs.rm(staging, { force: true }).catch(() => undefined);
   }

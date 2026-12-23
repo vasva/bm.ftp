@@ -14,7 +14,7 @@ Project overview: [WESTBOHEMIA.COM](https://www.westbohemia.com/developer/bm.ftp
 - **Read-only remote inspection.** Open remote files in VS Code without enabling edits to be written back to the server.
 - **Mouse and keyboard selection.** Select multiple entries with Cmd/Ctrl-click, select a range with Shift-click, and toggle entries with Space or Insert on Windows. Use Ctrl/Cmd+A in the focused active pane to select all visible entries; press it again to clear the selection.
 - **Folder and file operations.** Create remote folders and delete selected files or folders after confirmation.
-- **MCP access for AI agents.** Explicitly authorize local and FTP roots to let an MCP client list folders, search names and local file contents, navigate either pane, select matching items, and read bounded text files. MCP does not write, delete, or transfer files.
+- **MCP access for AI agents.** Explicitly authorize local and FTP roots to let an MCP client browse, search, read bounded text files, and request user-confirmed remote-to-local copies.
 - **Saved connection profiles.** After a successful connection, the extension remembers the host, port, username and protocol. Failed connections are not saved. Choose a profile from the popup or remove it there with a confirmation.
 - **SSH host-key verification.** On a new SFTP connection, review the SSH key algorithm and SHA256 fingerprint before trusting it. A changed key stops the connection until you explicitly verify and replace the saved key.
 
@@ -28,7 +28,9 @@ For SFTP, the first connection to a server displays its host-key algorithm and S
 
 Use the **MCP** toggle in the connection bar to grant or revoke AI-agent access. Granting access authorizes the local filesystem root and FTP root `/`, even when FTP is disconnected. Remote operations become available when a server is connected, and the grant remains active across reconnects until revoked or the bm.ftp panel closes. The green state means both roots are authorized.
 
-The agent can list and search entries, navigate the local or remote pane, select files by name, search local file contents, and read bounded text files. MCP operations do not create, edit, delete, upload, or download files. Text read or searched through MCP may be sent to the selected AI model; review the roots in the confirmation before granting access.
+The agent can list and search entries, navigate the local or remote pane, select files by name, search local file contents, read bounded text files, and request remote-to-local copies. Copies and replacement of existing files require confirmation in bm.ftp. Text read or searched through MCP may be sent to the selected AI model; review the roots in the confirmation before granting access.
+
+For long copies, `copy_to_local` returns a job ID immediately; the agent polls `get_copy_status` for progress and the final result, and can request cancellation with `cancel_copy`. The job runs while the panel and grant remain active. Its result is kept in memory until the next agent copy or grant revocation, and is lost when the panel closes. The synchronous `download_to_local` remains subject to the MCP client's own timeout, which can include time spent waiting for confirmation. Updating bm.ftp's generated configuration does not change an existing client's timeout setting.
 
 ## Development checks
 

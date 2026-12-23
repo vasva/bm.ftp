@@ -39,8 +39,6 @@ const vscodeMock = {
     createStatusBarItem() { return { text: '', tooltip: '', command: '', show() {}, hide() {}, dispose() {} }; },
     onDidChangeActiveTextEditor() { return { dispose() {} }; },
     createWebviewPanel() { return activePanel; },
-    async showWarningMessage(...args) { warningCalls.push(args); return warningResponse; },
-    async showInformationMessage() {},
     async showInputBox(...args) { folderCalls.push(args); return folderResponse; },
     async openTextDocument(uri) { return uri; },
     async showTextDocument(document) { return document; }
@@ -89,7 +87,17 @@ async function createHost(t, port) {
       cspSource: 'vscode-webview:',
       asWebviewUri(uri) { return uri; },
       onDidReceiveMessage(listener) { this.receive = listener; return { dispose() {} }; },
-      async postMessage(message) { this.messages.push(message); return true; },
+      async postMessage(message) {
+        this.messages.push(message);
+        if (message.type === 'show-message') {
+          if (message.severity === 'warning') warningCalls.push([message.message, { modal: true }, message.confirmLabel]);
+          queueMicrotask(() => panel.webview.receive({
+            type: 'message-dialog-result', requestId: message.requestId,
+            confirmed: warningResponse === message.confirmLabel
+          }));
+        }
+        return true;
+      },
       messages: []
     },
     onDidDispose(listener) { this.disposeListener = listener; return { dispose() {} }; },
@@ -114,6 +122,9 @@ async function createHost(t, port) {
   t.after(() => readonlyProvider.dispose());
   CommanderPanel.createOrShow(context);
   const instance = CommanderPanel.current;
+
+  panel.webview.receive({ type: 'ready' });
+  await instance.operationQueue.enqueue(async () => undefined);
 
   t.after(async () => {
     panel.disposeListener?.();
@@ -258,6 +269,18 @@ test('FTP mkdir creates the requested directory and a denied mkdir reports an er
   await host.send({ type: 'create-folder', pane: 'remote' });
   assert.equal(server.directories.has('/denied'), false);
   assert.ok(host.messages.some((message) => message.type === 'error' && message.operation === 'create-folder' && /550|Directory creation denied/i.test(message.error)));
+});
+
+test('agent download transfers exact bytes through a real FTP client', async (t) => {
+  const content = Buffer.from([0, 1, 2, 254, 255]);
+  const { host } = await createWritableFixture(t, { files: { '/agent.bin': content } });
+  const root = await fs.realpath(host.panel.workspaceRoot);
+  const sessionId = host.instance.agentSessionId;
+  await host.instance.grantAgentAccess('/', root, sessionId);
+  host.instance.showMessageDialog = async () => true;
+  const result = await host.instance.handleAgentRequest({ method: 'download_to_local', params: { sessionId, paths: ['/agent.bin'], destination: root } });
+  assert.deepEqual(result.paths, [path.join(root, 'agent.bin')]);
+  assert.deepEqual(await fs.readFile(result.paths[0]), content);
 });
 
 test('single-file upload and download preserve exact bytes and report completed progress', async (t) => {

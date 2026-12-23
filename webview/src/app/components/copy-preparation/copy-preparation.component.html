@@ -1,0 +1,15 @@
+<div class="transfer-backdrop">
+  <section #dialog class="transfer-dialog" role="dialog" aria-modal="true" aria-labelledby="preparation-title" tabindex="-1" (keydown)="handleKeydown($event)">
+    <span class="material-symbols-outlined transfer-icon" aria-hidden="true">folder_open</span>
+    <h2 id="preparation-title">Preparing copy</h2>
+    <p class="transfer-name" [title]="preparation.name">{{ preparation.name || 'Please wait…' }}</p>
+    <div class="transfer-progress-row" aria-live="polite">
+      <label for="preparation-progress">{{ preparation.phase }} <span>{{ preparation.count }}{{ preparation.total !== undefined ? ' / ' + preparation.total : '' }} items</span></label>
+      @if (preparation.total !== undefined && preparation.total > 0) {
+        <progress id="preparation-progress" [value]="preparation.count" [max]="preparation.total"></progress>
+      } @else {
+        <progress id="preparation-progress" aria-label="Preparing copy"></progress>
+      }
+    </div>
+  </section>
+</div>

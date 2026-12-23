@@ -3,10 +3,13 @@ import { CommanderFooterComponent } from './components/commander-footer/commande
 import { ConnectionBarComponent } from './components/connection-bar/connection-bar.component';
 import { formatForgetConnectionMessage, sameConnectionProfile } from './connection-profile';
 import type { ConnectionProfile } from './connection-profile';
+import { CopyPreparationComponent } from './components/copy-preparation/copy-preparation.component';
+import type { CopyPreparation } from './components/copy-preparation/copy-preparation.component';
 import { CopyProgressComponent } from './components/copy-progress/copy-progress.component';
 import type { CopyProgress } from './components/copy-progress/copy-progress.component';
-import { ConfirmationDialogComponent } from './components/confirmation-dialog/confirmation-dialog.component';
-import { ErrorDialogComponent } from './components/error-dialog/error-dialog.component';
+import { MessageDialogComponent } from './components/message-dialog/message-dialog.component';
+import type { MessageDialogSeverity } from './components/message-dialog/message-dialog.component';
+import type { MessageDialogTableRow } from './components/message-dialog/message-dialog.component';
 import type { FileEntry, SortColumn, SortState } from './components/file-view/file-view.component';
 import { FilePaneComponent } from './components/file-pane/file-pane.component';
 import { hasVisibleFileSelection, shouldHandleSelectAll, toggleAllSelection } from './selection';
@@ -29,7 +32,18 @@ interface HostMessage {
   connected?: boolean;
   error?: string;
   transfer?: string;
+  message?: string;
+  title?: string;
+  hint?: string;
+  severity?: MessageDialogSeverity;
+  cancelLabel?: string;
+  confirmLabel?: string;
+  confirmTone?: 'primary' | 'danger';
+  tableRows?: MessageDialogTableRow[];
+  renamedItems?: MessageDialogTableRow[];
+  confirmed?: boolean;
   progress?: CopyProgress | null;
+  preparation?: CopyPreparation | null;
   requestId?: string;
   expiresAt?: number;
   action?: 'navigate' | 'select';
@@ -44,10 +58,22 @@ interface HostMessage {
   agentAccessPending?: boolean;
 }
 
+interface MessageDialogState {
+  title: string;
+  message: string;
+  hint: string;
+  severity: MessageDialogSeverity;
+  cancelLabel: string;
+  confirmLabel: string;
+  confirmTone: 'primary' | 'danger';
+  tableRows?: MessageDialogTableRow[];
+  requestId?: string;
+}
+
 @Component({
   selector: 'bm-root',
   standalone: true,
-  imports: [CommanderFooterComponent, ConnectionBarComponent, CopyProgressComponent, ConfirmationDialogComponent, ErrorDialogComponent, FilePaneComponent],
+  imports: [CommanderFooterComponent, ConnectionBarComponent, CopyPreparationComponent, CopyProgressComponent, MessageDialogComponent, FilePaneComponent],
   templateUrl: './app.component.html',
   styleUrl: './app.component.css'
 })
@@ -116,15 +142,15 @@ export class AppComponent implements OnInit, OnDestroy {
   busy = false;
   status = 'Choose a server to connect.';
   error = '';
-  errorTitle = '';
-  errorMessage = '';
-  errorHint = '';
+  messageDialog: MessageDialogState | null = null;
   copyProgress: CopyProgress | null = null;
+  copyPreparation: CopyPreparation | null = null;
   forgetConfirmationProfile: ConnectionProfile | null = null;
   forgetRequestPending = false;
+  private readonly queuedMessageDialogs: MessageDialogState[] = [];
 
   get modalOpen(): boolean {
-    return Boolean(this.errorMessage || this.copyProgress || this.forgetConfirmationProfile);
+    return Boolean(this.copyPreparation || this.copyProgress || this.forgetConfirmationProfile || this.messageDialog);
   }
 
   get filteredLocalEntries(): FileEntry[] {
@@ -185,8 +211,15 @@ export class AppComponent implements OnInit, OnDestroy {
     return formatForgetConnectionMessage(profile);
   }
 
-  dismissError(): void {
-    this.errorMessage = '';
+  closeMessageDialog(confirmed: boolean): void {
+    const dialog = this.messageDialog;
+    this.messageDialog = this.queuedMessageDialogs.shift() ?? null;
+    if (dialog?.requestId) this.bridge.postMessage({ type: 'message-dialog-result', requestId: dialog.requestId, confirmed });
+  }
+
+  private enqueueMessageDialog(dialog: MessageDialogState): void {
+    if (this.messageDialog) this.queuedMessageDialogs.push(dialog);
+    else this.messageDialog = dialog;
   }
 
   connect(): void {
@@ -336,6 +369,7 @@ export class AppComponent implements OnInit, OnDestroy {
     if (message.agentAccessActive !== undefined) this.agentAccessActive = message.agentAccessActive;
     if (message.agentRemoteAccess !== undefined) this.agentRemoteAccess = message.agentRemoteAccess;
     if (message.agentAccessPending !== undefined) this.agentAccessPending = message.agentAccessPending;
+    if (message.preparation !== undefined) this.copyPreparation = message.preparation;
     if (message.progress !== undefined) this.copyProgress = message.progress;
     if (message.savedProfiles !== undefined) {
       this.savedProfiles = message.savedProfiles;
@@ -363,12 +397,38 @@ export class AppComponent implements OnInit, OnDestroy {
       };
     }
     if (message.connected !== undefined) this.connected = message.connected;
+    if (message.type === 'show-message') {
+      this.enqueueMessageDialog({
+        title: message.title ?? 'Message',
+        message: message.message ?? '',
+        hint: message.hint ?? '',
+        severity: message.severity ?? 'info',
+        cancelLabel: message.cancelLabel ?? '',
+        confirmLabel: message.confirmLabel ?? 'OK',
+        confirmTone: message.confirmTone ?? 'primary',
+        tableRows: message.tableRows ?? [],
+        requestId: message.requestId
+      });
+    }
+    if (message.type === 'dismiss-message' && message.requestId) {
+      const index = this.queuedMessageDialogs.findIndex((dialog) => dialog.requestId === message.requestId);
+      if (index >= 0) this.queuedMessageDialogs.splice(index, 1);
+      if (this.messageDialog?.requestId === message.requestId) this.messageDialog = this.queuedMessageDialogs.shift() ?? null;
+    }
+    if (message.type === 'copy-renamed' && (message.message || message.renamedItems?.length)) {
+      this.enqueueMessageDialog({
+        title: 'Copy complete', message: message.message ?? '', hint: '', severity: 'info',
+        cancelLabel: '', confirmLabel: 'OK', confirmTone: 'primary', tableRows: message.renamedItems ?? []
+      });
+    }
     if (message.error) {
       if (message.operation === 'forget-connection') this.forgetRequestPending = false;
       this.error = message.error;
-      this.errorTitle = errorTitleFor(message.operation);
-      this.errorMessage = message.error;
-      this.errorHint = errorHintFor(message.operation);
+      this.enqueueMessageDialog({
+        title: errorTitleFor(message.operation), message: message.error, hint: errorHintFor(message.operation),
+        severity: 'error', cancelLabel: '', confirmLabel: 'OK', confirmTone: 'primary'
+      });
+      this.copyPreparation = null;
       this.copyProgress = null;
     }
     if (message.error) {

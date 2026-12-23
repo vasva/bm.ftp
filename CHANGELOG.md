@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.6 — 2026-11-12
+
+- Allow user-confirmed MCP downloads from the connected server to a granted local destination without overwriting existing files.
+
+- Show progress while preparing a copy and checking destination names.
+
+- Warn before downloading names the destination filesystem cannot distinguish, preserve all items with distinct names, and report renamed paths.
+- Replaced system message prompts with shared, VS Code-themed Angular dialogs.
+
 ## 0.1.5 — 2026-11-11
 
 - Added Ctrl/Cmd+A selection for all visible entries in the focused active pane; pressing it again clears the selection.

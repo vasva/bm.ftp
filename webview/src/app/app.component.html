@@ -26,14 +26,19 @@
     (createFolderRequested)="createFolder(activePane)" (deleteRequested)="deleteSelected()"></bm-commander-footer>
 </div>
 
+@if (copyPreparation; as preparation) { <bm-copy-preparation [preparation]="preparation"></bm-copy-preparation> }
+
 @if (copyProgress; as transfer) { <bm-copy-progress [progress]="transfer"></bm-copy-progress> }
 
-@if (errorMessage) {
-  <bm-error-dialog [title]="errorTitle" [message]="errorMessage" [hint]="errorHint" (dismissed)="dismissError()"></bm-error-dialog>
+@if (messageDialog; as dialog) {
+  <bm-message-dialog [title]="dialog.title" [message]="dialog.message" [hint]="dialog.hint"
+    [severity]="dialog.severity" [cancelLabel]="dialog.cancelLabel" [confirmLabel]="dialog.confirmLabel"
+    [confirmTone]="dialog.confirmTone" [tableRows]="dialog.tableRows ?? []" (confirmed)="closeMessageDialog(true)"
+    (cancelled)="closeMessageDialog(false)"></bm-message-dialog>
 }
 
 @if (forgetConfirmationProfile; as pendingForget) {
-  <bm-confirmation-dialog title="Forget saved connection?" [message]="forgetConfirmationMessage(pendingForget)"
-    cancelLabel="Cancel" confirmLabel="Forget connection" (confirmed)="confirmForgetSavedProfile()"
-    (cancelled)="cancelForgetSavedProfile()"></bm-confirmation-dialog>
+  <bm-message-dialog title="Forget saved connection?" [message]="forgetConfirmationMessage(pendingForget)"
+    severity="warning" cancelLabel="Cancel" confirmLabel="Forget connection" confirmTone="danger" (confirmed)="confirmForgetSavedProfile()"
+    (cancelled)="cancelForgetSavedProfile()"></bm-message-dialog>
 }
