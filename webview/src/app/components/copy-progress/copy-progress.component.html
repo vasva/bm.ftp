@@ -1,11 +1,16 @@
-<div class="transfer-backdrop">
+<div class="transfer-backdrop" [attr.inert]="confirmingStop ? '' : null">
   <section #dialog class="transfer-dialog" role="dialog" aria-modal="true" aria-labelledby="transfer-title" tabindex="-1" (keydown)="handleKeydown($event)">
     <span class="material-symbols-outlined transfer-icon" aria-hidden="true">{{ progress.direction === 'upload' ? 'cloud_upload' : 'cloud_download' }}</span>
     <h2 id="transfer-title">{{ progress.direction === 'upload' ? 'Uploading to server' : 'Downloading from server' }}</h2>
     <p class="transfer-name" [title]="progress.name">{{ progress.name }}</p>
     <div class="transfer-total"><span>Total size</span><strong>{{ formatSize(progress.total) }}</strong></div>
-    <p class="transfer-counts">{{ progress.copiedItems }} / {{ progress.totalItems }} items copied · {{ progress.verifiedItems }} / {{ progress.totalItems }} checked</p>
 
+    @if (progress.totalItems > 0) {
+      <div class="transfer-progress-row">
+        <label for="items-progress">Items processed <span>{{ progress.copiedItems }} / {{ progress.totalItems }}</span></label>
+        <progress id="items-progress" [value]="progress.copiedItems" [max]="progress.totalItems" aria-label="Items processed"></progress>
+      </div>
+    }
     <div class="transfer-progress-row">
       <label for="copied-progress">Copied <span>{{ formatSize(progress.transferred) }} / {{ formatSize(progress.total) }}</span></label>
       <progress id="copied-progress" [value]="progressPercent(progress.transferred, progress.total)" max="100" aria-label="Copied bytes"></progress>
@@ -18,6 +23,24 @@
       <label for="overall-progress">Overall <span>{{ overallProgressPercent(progress) }}%</span></label>
       <progress id="overall-progress" [value]="overallProgressPercent(progress)" max="100"></progress>
     </div>
-    <p class="transfer-phase">{{ progress.phase === 'transfer' ? 'Transferring file…' : 'Checking transferred file size…' }}</p>
+    @if (progress.stopping) {
+      <p class="transfer-phase" role="status">Stopping transfer…</p>
+    } @else {
+      @if (progress.recovery; as recovery) {
+        <p class="transfer-phase" role="status">{{ recovery.message }}</p>
+      } @else {
+        <p class="transfer-phase">{{ progress.phase === 'transfer' ? 'Transferring file…' : 'Checking transferred file size…' }}</p>
+      }
+      <div class="recovery-actions">
+        <button #cancelButton type="button" class="secondary" (click)="confirmingStop = true">Cancel</button>
+        @if (progress.recovery?.retryLabel; as label) { <button #retryButton type="button" (click)="recoveryAction.emit('retry')">{{ label }}</button> }
+      </div>
+    }
   </section>
 </div>
+@if (confirmingStop) {
+  <bm-message-dialog title="Stop transfer?" severity="warning" message="Do you want to stop copying? Completed files will be kept."
+    cancelLabel="Continue copying" confirmLabel="Stop transfer" confirmTone="danger"
+    (cancelled)="confirmingStop = false" (confirmed)="confirmingStop = false; recoveryAction.emit('cancel')">
+  </bm-message-dialog>
+}

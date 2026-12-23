@@ -12,6 +12,81 @@ import {
 
 test.beforeEach(async ({ page }) => installMockBridge(page));
 
+test('replacement dialog offers keyboard-accessible skip and sends its choice', async ({ page }) => {
+  for (const choice of ['Skip identical', 'Replace all', 'Cancel']) {
+    await deliverHostMessage(page, { type: 'show-message', requestId: choice, title: 'Replace existing files?', message: 'Choose an action.', severity: 'warning', cancelLabel: 'Cancel', skipLabel: 'Skip identical', confirmLabel: 'Replace all', confirmTone: 'danger' });
+    const dialog = page.getByRole('alertdialog');
+    await expect(dialog.getByRole('button')).toHaveText(['Cancel', 'Skip identical', 'Replace all']);
+    await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(dialog.getByRole('button', { name: 'Skip identical' })).toBeFocused();
+    const response = waitForHostMessage(page, 'message-dialog-result');
+    const button = dialog.getByRole('button', { name: choice });
+    const color = await button.evaluate(element => getComputedStyle(element).backgroundColor);
+    await button.hover();
+    await expect(button).toHaveCSS('filter', 'brightness(1.15)');
+    await expect(button).toHaveCSS('background-color', color);
+    await button.click();
+    const result = await response;
+    expect(result).toMatchObject({ requestId: choice, confirmed: choice !== 'Cancel' });
+    expect(result.skipIdentical).toBe(choice === 'Skip identical' ? true : undefined);
+    await expect(dialog).toBeHidden();
+  }
+});
+
+test('copy cancellation requires confirmation and only stops the current transfer', async ({ page }) => {
+  const progress = { transferId: 'upload-1', direction: 'upload', name: 'large.bin', total: 100, transferred: 25, verified: 0, totalItems: 2, copiedItems: 0, verifiedItems: 0, phase: 'transfer' };
+  await deliverHostMessage(page, { type: 'copy-progress', progress });
+  const cancel = page.getByRole('button', { name: 'Cancel' });
+  await cancel.click();
+  const confirm = page.getByRole('alertdialog', { name: 'Stop transfer?' });
+  await expect(confirm.getByRole('button', { name: 'Continue copying' })).toBeFocused();
+  await deliverHostMessage(page, { type: 'copy-progress', progress: { ...progress, transferred: 40 } });
+  await page.keyboard.press('Escape');
+  await expect(confirm).toBeHidden();
+  expect(await getHostMessages(page, 'cancel-copy')).toHaveLength(0);
+  await cancel.click();
+  const stop = waitForHostMessage(page, 'cancel-copy');
+  await confirm.getByRole('button', { name: 'Stop transfer' }).click();
+  expect(await stop).toMatchObject({ requestId: 'upload-1' });
+  await deliverHostMessage(page, { type: 'copy-progress', progress: null });
+  await expect(confirm).toBeHidden();
+});
+
+test('copy recovery stays in progress dialog and sends retry or cancel', async ({ page }) => {
+  const progress = { direction: 'download', name: 'file.txt', total: 100, transferred: 25, verified: 0, totalItems: 1, copiedItems: 0, verifiedItems: 0, phase: 'transfer' };
+  await deliverHostMessage(page, { type: 'copy-progress', progress });
+  const dialog = page.getByRole('dialog', { name: 'Downloading from server' });
+  await deliverHostMessage(page, { type: 'copy-progress', progress: { ...progress, recovery: { requestId: 'recovery-1', message: 'Retrying in 5 seconds', retryLabel: 'Retry now' } } });
+  await expect(dialog.getByText('Retrying in 5 seconds')).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(dialog.getByRole('button', { name: 'Retry now' })).toBeFocused();
+  const cancel = dialog.getByRole('button', { name: 'Cancel' });
+  await cancel.hover();
+  await expect(cancel).toHaveCSS('filter', 'brightness(1.15)');
+  await expect(cancel).toHaveCSS('box-shadow', /inset/);
+  const retry = dialog.getByRole('button', { name: 'Retry now' });
+  await retry.hover();
+  await deliverHostMessage(page, { type: 'copy-progress', progress: { ...progress, recovery: { requestId: 'recovery-1', message: 'Retrying in 4 seconds', retryLabel: 'Retry now' } } });
+  await expect(dialog.getByText('Retrying in 4 seconds')).toBeVisible();
+  await expect(cancel).toHaveCSS('box-shadow', 'none');
+  await expect(retry).toHaveCSS('box-shadow', /inset/);
+  await expect(retry).toHaveCSS('filter', 'brightness(1.15)');
+  let response = waitForHostMessage(page, 'copy-recovery');
+  await page.keyboard.press('Enter');
+  expect(await response).toMatchObject({ requestId: 'recovery-1', action: 'retry' });
+  await deliverHostMessage(page, { type: 'copy-progress', progress: { ...progress, recovery: { requestId: 'recovery-2', message: 'Reconnecting…' } } });
+  await expect(dialog.getByRole('button', { name: 'Retry now' })).toHaveCount(0);
+  await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+  response = waitForHostMessage(page, 'copy-recovery');
+  await page.keyboard.press('Escape');
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Stop transfer' }).click();
+  expect(await response).toMatchObject({ requestId: 'recovery-2', action: 'cancel' });
+  await deliverHostMessage(page, { type: 'copy-progress', progress: null });
+  await expect(dialog).toBeHidden();
+});
+
 async function chooseProtocol(page: import('@playwright/test').Page, protocol: 'ftp' | 'ftps' | 'sftp') {
   const labels = { ftp: 'FTP', ftps: 'FTPS', sftp: 'SFTP (SSH)' };
   await page.getByRole('button', { name: 'Connection protocol' }).click();
@@ -141,11 +216,15 @@ test('copy progress updates deterministically and closes when the host clears it
     type: 'copy-progress',
     progress: {
       direction: 'download', name: 'alpha-remote.txt', total: 100, transferred: 25,
-      verified: 0, totalItems: 1, copiedItems: 0, verifiedItems: 0, phase: 'transfer'
+      verified: 0, totalItems: 3405, copiedItems: 456, verifiedItems: 456, phase: 'transfer'
     }
   });
   const dialog = page.getByRole('dialog', { name: 'Downloading from server' });
   await expect(dialog).toBeVisible();
+  const items = dialog.getByRole('progressbar', { name: 'Items processed' });
+  await expect(items).toBeVisible();
+  await expect(items).toHaveJSProperty('value', 456);
+  await expect(items).toHaveJSProperty('max', 3405);
   await expect(dialog.getByRole('progressbar', { name: 'Copied bytes' })).toHaveAttribute('value', '25');
   await expect(dialog).toBeFocused();
 
@@ -153,9 +232,10 @@ test('copy progress updates deterministically and closes when the host clears it
     type: 'copy-progress',
     progress: {
       direction: 'download', name: 'alpha-remote.txt', total: 100, transferred: 100,
-      verified: 100, totalItems: 1, copiedItems: 1, verifiedItems: 1, phase: 'verify'
+      verified: 100, totalItems: 3405, copiedItems: 3405, verifiedItems: 3405, phase: 'verify'
     }
   });
+  await expect(items).toHaveJSProperty('value', 3405);
   await expect(dialog.getByRole('progressbar', { name: 'Checked bytes' })).toHaveAttribute('value', '100');
   await deliverHostMessage(page, { type: 'copy-progress', progress: null });
   await expect(dialog).toBeHidden();
@@ -482,6 +562,7 @@ test('Rename sits between Copy and Mkdir and follows the renamed local file', as
   await page.keyboard.type('new.txt');
   await expect(input).toHaveValue('new.txt');
   await confirm.hover();
+  await expect(confirm).toHaveCSS('filter', 'brightness(1.15)');
   await expect(confirm).toHaveCSS('background-color', 'rgb(229, 183, 93)');
   const response = waitForHostMessage(page, 'message-dialog-result');
   await confirm.click();
@@ -574,8 +655,12 @@ test('Mkdir opens an empty name field and keeps Create gold', async ({ page }) =
   await expect(create).toHaveCSS('opacity', '1');
   await input.fill(' .. ');
   await expect(create).toBeDisabled();
+  await create.hover();
+  await expect(create).toHaveCSS('filter', 'none');
+  await expect(create).toHaveCSS('box-shadow', 'none');
   await input.fill('New projects');
   await create.hover();
+  await expect(create).toHaveCSS('filter', 'brightness(1.15)');
   await expect(create).toHaveCSS('background-color', 'rgb(229, 183, 93)');
   const result = waitForHostMessage(page, 'message-dialog-result');
   await create.click();

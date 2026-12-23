@@ -34,6 +34,9 @@
       @if (cancelLabel) {
         <button #cancelButton type="button" class="secondary" (click)="cancelled.emit()">{{ cancelLabel }}</button>
       }
+      @if (skipLabel) {
+        <button #skipButton type="button" class="name-action" (click)="skipped.emit()">{{ skipLabel }}</button>
+      }
       <button #confirmButton type="button" [class.name-action]="originalName !== undefined" [class.danger]="confirmTone === 'danger'" [disabled]="!canConfirm" (click)="confirm()">{{ confirmLabel }}</button>
     </div>
   </section>

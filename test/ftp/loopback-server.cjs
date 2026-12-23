@@ -1,10 +1,12 @@
 const net = require('node:net');
+const tls = require('node:tls');
 const path = require('node:path').posix;
 
 class ReadOnlyFtpServer {
   constructor({
     username = 'tester', password = 'correct-password', files, directories, failListingPaths = [],
-    writable = false, denyMkdirPaths = [], sizeAdjustments = {}, defaultSizeAdjustment = 0
+    writable = false, denyMkdirPaths = [], sizeAdjustments = {}, defaultSizeAdjustment = 0,
+    tlsOptions, interruptDownload = false, interruptUploadNumber = 0, loseUploadReplyNumber = 0, omitListingSize = false
   } = {}) {
     this.username = username;
     this.password = password;
@@ -18,6 +20,12 @@ class ReadOnlyFtpServer {
     this.denyMkdirPaths = new Set(denyMkdirPaths);
     this.sizeAdjustments = new Map(Object.entries(sizeAdjustments));
     this.defaultSizeAdjustment = defaultSizeAdjustment;
+    this.tlsOptions = tlsOptions;
+    this.interruptDownload = interruptDownload;
+    this.interruptUploadNumber = interruptUploadNumber;
+    this.loseUploadReplyNumber = loseUploadReplyNumber;
+    this.uploadCount = 0;
+    this.omitListingSize = omitListingSize;
     this.commands = [];
     this.sockets = new Set();
     this.server = net.createServer((socket) => this.acceptControl(socket));
@@ -37,6 +45,7 @@ class ReadOnlyFtpServer {
   }
 
   acceptControl(socket) {
+    const rawControl = socket;
     this.sockets.add(socket);
     socket.on('close', () => this.sockets.delete(socket));
     socket.setEncoding('utf8');
@@ -47,7 +56,7 @@ class ReadOnlyFtpServer {
     let passive;
     let renameFrom;
 
-    socket.on('data', (chunk) => {
+    const receive = (chunk) => {
       input += chunk;
       let end;
       while ((end = input.indexOf('\r\n')) >= 0) {
@@ -55,7 +64,8 @@ class ReadOnlyFtpServer {
         input = input.slice(end + 2);
         void handle(line);
       }
-    });
+    };
+    socket.on('data', receive);
 
     const write = (line) => { if (!socket.destroyed) socket.write(`${line}\r\n`); };
     const disposePassive = () => {
@@ -69,9 +79,26 @@ class ReadOnlyFtpServer {
       const separator = line.indexOf(' ');
       const command = (separator < 0 ? line : line.slice(0, separator)).toUpperCase();
       const argument = separator < 0 ? '' : line.slice(separator + 1);
-      this.commands.push({ command, argument });
+      this.commands.push({ command, argument, cwd });
 
       switch (command) {
+        case 'AUTH': {
+          if (!this.tlsOptions || argument.toUpperCase() !== 'TLS') { write('502 TLS unavailable'); break; }
+          write('234 Proceed with TLS');
+          socket.removeListener('data', receive);
+          const secure = new tls.TLSSocket(socket, { isServer: true, secureContext: tls.createSecureContext(this.tlsOptions) });
+          secure.on('error', () => undefined);
+          socket = secure;
+          this.sockets.add(secure);
+          secure.on('close', () => this.sockets.delete(secure));
+          secure.setEncoding('utf8');
+          secure.on('data', receive);
+          break;
+        }
+        case 'PBSZ':
+        case 'PROT':
+          write('200 Protection accepted');
+          break;
         case 'USER':
           write(argument === this.username ? '331 Password required' : '530 Unknown user');
           break;
@@ -111,7 +138,9 @@ class ReadOnlyFtpServer {
         }
         case 'EPSV': {
           disposePassive();
-          passive = { server: net.createServer((dataSocket) => { passive.socket = dataSocket; }) };
+          const onDataSocket = (dataSocket) => { passive.socket = dataSocket; };
+          passive = { server: this.tlsOptions ? tls.createServer(this.tlsOptions, onDataSocket) : net.createServer(onDataSocket) };
+          passive.server.on('tlsClientError', () => undefined);
           await new Promise((resolve, reject) => {
             passive.server.once('error', reject);
             passive.server.listen(0, '127.0.0.1', resolve);
@@ -146,7 +175,7 @@ class ReadOnlyFtpServer {
             write('226 Transfer complete');
           };
           if (activePassive.socket) finish();
-          else activePassive.server.once('connection', () => setImmediate(finish));
+          else activePassive.server.once(this.tlsOptions ? 'secureConnection' : 'connection', () => setImmediate(finish));
           break;
         }
         case 'RETR': {
@@ -169,13 +198,22 @@ class ReadOnlyFtpServer {
           const activePassive = passive;
           write('150 Opening data connection');
           const finish = () => {
+            if (this.interruptDownload) {
+              this.interruptDownload = false;
+              activePassive.socket.write(content.subarray(0, Math.max(1, Math.floor(content.length / 2))), () => {
+                activePassive.socket.destroy();
+                socket.destroy();
+                activePassive.server.close();
+              });
+              return;
+            }
             activePassive.socket.end(content);
             activePassive.server.close();
             if (passive === activePassive) passive = undefined;
             write('226 Transfer complete');
           };
           if (activePassive.socket) finish();
-          else activePassive.server.once('connection', () => setImmediate(finish));
+          else activePassive.server.once(this.tlsOptions ? 'secureConnection' : 'connection', () => setImmediate(finish));
           break;
         }
         case 'STOR': {
@@ -200,19 +238,45 @@ class ReadOnlyFtpServer {
             break;
           }
           const activePassive = passive;
+          const uploadNumber = ++this.uploadCount;
+          this.onUploadStart?.(uploadNumber, target, cwd);
           write('150 Opening data connection');
           const receiveUpload = (dataSocket) => {
             const chunks = [];
-            dataSocket.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+            let interrupted = false;
+            dataSocket.on('data', (chunk) => {
+              if (interrupted) return;
+              if (uploadNumber === this.interruptUploadNumber) {
+                interrupted = true;
+                dataSocket.pause();
+                chunks.push(Buffer.from(chunk.subarray(0, 8)));
+                this.interruptUploadNumber = 0;
+                this.interruptedUploadBytes = Buffer.concat(chunks).length;
+                this.files.set(target, Buffer.concat(chunks));
+                rawControl.write('421 Connection closed during upload\r\n', () => {
+                  setTimeout(() => {
+                    dataSocket.destroy();
+                    socket.destroy();
+                    activePassive.server.close();
+                  }, 50);
+                });
+              } else chunks.push(Buffer.from(chunk));
+            });
             dataSocket.once('end', () => {
+              if (interrupted) return;
               this.files.set(target, Buffer.concat(chunks));
               activePassive.server.close();
               if (passive === activePassive) passive = undefined;
+              if (uploadNumber === this.loseUploadReplyNumber) {
+                this.loseUploadReplyNumber = 0;
+                rawControl.write('421 Connection lost after upload\r\n', () => socket.destroy());
+                return;
+              }
               write('226 Transfer complete');
             });
           };
           if (activePassive.socket) receiveUpload(activePassive.socket);
-          else activePassive.server.once('connection', receiveUpload);
+          else activePassive.server.once(this.tlsOptions ? 'secureConnection' : 'connection', receiveUpload);
           break;
         }
         case 'SIZE': {
@@ -305,7 +369,7 @@ class ReadOnlyFtpServer {
     for (const [filePath, content] of this.files) {
       if (path.dirname(filePath) !== directory) continue;
       const size = content.length + this.defaultSizeAdjustment + Number(this.sizeAdjustments.get(filePath) ?? 0);
-      rows.push(`type=file;size=${size};modify=20261023000000; ${path.basename(filePath)}\r\n`);
+      rows.push(`type=file;${this.omitListingSize ? '' : `size=${size};`}modify=20261023000000; ${path.basename(filePath)}\r\n`);
     }
     return rows.join('');
   }

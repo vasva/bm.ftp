@@ -13,7 +13,7 @@ export type ProgressType = 'upload' | 'download';
 export interface RemoteTransport {
   readonly closed: boolean;
   readonly protocol: ConnectionProfile['protocol'];
-  connect(profile: ConnectionProfile, password: string): Promise<string>;
+  connect(profile: ConnectionProfile, password: string, freshSession?: boolean): Promise<string>;
   close(): void;
   list(directory: string): Promise<RemoteEntry[]>;
   createDir(directory: string): Promise<void>;

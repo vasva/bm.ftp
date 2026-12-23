@@ -7,7 +7,7 @@ export interface MessageDialogTableRow { originalName: string; newName: string; 
   selector: 'bm-message-dialog',
   standalone: true,
   templateUrl: './message-dialog.component.html',
-  styleUrl: './message-dialog.component.css'
+  styleUrls: ['./message-dialog.component.css', '../dialog-buttons.css']
 })
 export class MessageDialogComponent implements AfterViewInit, OnDestroy {
   @Input() title = 'Message';
@@ -15,14 +15,17 @@ export class MessageDialogComponent implements AfterViewInit, OnDestroy {
   @Input() hint = '';
   @Input() severity: MessageDialogSeverity = 'info';
   @Input() cancelLabel = '';
+  @Input() skipLabel = '';
   @Input() confirmLabel = 'OK';
   @Input() confirmTone: 'primary' | 'danger' = 'primary';
   @Input() tableRows: MessageDialogTableRow[] = [];
   @Input() originalName?: string;
   @Output() confirmed = new EventEmitter<string | undefined>();
   @Output() cancelled = new EventEmitter<void>();
+  @Output() skipped = new EventEmitter<void>();
   @ViewChild('nameInput') private nameInput?: ElementRef<HTMLInputElement>;
   @ViewChild('cancelButton') private cancelButton?: ElementRef<HTMLButtonElement>;
+  @ViewChild('skipButton') private skipButton?: ElementRef<HTMLButtonElement>;
   @ViewChild('confirmButton') private confirmButton?: ElementRef<HTMLButtonElement>;
   private previousFocus: HTMLElement | undefined;
   newName = '';
@@ -72,7 +75,7 @@ export class MessageDialogComponent implements AfterViewInit, OnDestroy {
     }
     if (event.key === 'Tab') {
       event.preventDefault();
-      const controls = [this.nameInput?.nativeElement, this.cancelButton?.nativeElement, this.confirmButton?.nativeElement]
+      const controls = [this.nameInput?.nativeElement, this.cancelButton?.nativeElement, this.skipButton?.nativeElement, this.confirmButton?.nativeElement]
         .filter((control): control is HTMLInputElement | HTMLButtonElement => !!control && !control.disabled);
       const index = controls.findIndex((control) => control === document.activeElement);
       controls[(index + (event.shiftKey ? -1 : 1) + controls.length) % controls.length]?.focus();

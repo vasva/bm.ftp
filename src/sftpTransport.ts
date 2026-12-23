@@ -45,9 +45,10 @@ export class SftpTransport implements RemoteTransport {
     const signalConnectionEnd = (): void => {
       const wasConnected = this.sftp !== undefined && !this.ended;
       const isActiveAttempt = attempt === this.attempt && this.client === client;
+      if (!isActiveAttempt) return;
       this.ended = true;
       this.sftp = undefined;
-      if (wasConnected && isActiveAttempt) this.onConnectionLost();
+      if (wasConnected) this.onConnectionLost();
     };
     client.on('close', signalConnectionEnd);
     client.on('error', signalConnectionEnd);
@@ -103,7 +104,7 @@ export class SftpTransport implements RemoteTransport {
 
   async list(directory: string): Promise<RemoteEntry[]> {
     const entries = await asPromise<FileEntryWithStats[]>((callback) => this.requireSftp().readdir(directory, callback));
-    return entries.map(({ filename, attrs }) => ({ name: filename, size: attrs.size ?? 0, isFile: attrs.isFile(), isDirectory: attrs.isDirectory(), isSymbolicLink: attrs.isSymbolicLink(), modifiedAt: attrs.mtime === undefined ? undefined : new Date(attrs.mtime * 1000) }));
+    return entries.map(({ filename, attrs }) => ({ name: filename, size: attrs.size ?? NaN, isFile: attrs.isFile(), isDirectory: attrs.isDirectory(), isSymbolicLink: attrs.isSymbolicLink(), modifiedAt: attrs.mtime === undefined ? undefined : new Date(attrs.mtime * 1000) }));
   }
 
   async createDir(directory: string): Promise<void> {
@@ -127,16 +128,18 @@ export class SftpTransport implements RemoteTransport {
   }
 
   async uploadFrom(localPath: string, remotePath: string): Promise<void> {
+    const sftp = this.requireSftp();
     const source = createReadStream(localPath);
     let bytes = 0;
     source.on('data', (chunk: Buffer | string) => { bytes += Buffer.byteLength(chunk); this.progressHandler?.({ type: 'upload', bytes }); });
-    await pipeline(source, this.requireSftp().createWriteStream(remotePath, { flags: 'w' }));
+    await pipeline(source, sftp.createWriteStream(remotePath, { flags: 'w' }));
   }
 
   async downloadTo(destination: string | NodeJS.WritableStream, remotePath: string): Promise<void> {
+    const sftp = this.requireSftp();
     const output = typeof destination === 'string' ? createWriteStream(destination) : destination;
     let bytes = 0;
-    const source = this.requireSftp().createReadStream(remotePath);
+    const source = sftp.createReadStream(remotePath);
     source.on('data', (chunk: Buffer | string) => { bytes += Buffer.byteLength(chunk); this.progressHandler?.({ type: 'download', bytes }); });
     await pipeline(source, output as NodeJS.WritableStream);
   }
