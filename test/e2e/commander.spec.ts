@@ -399,6 +399,137 @@ test('SFTP carries absolute remote paths for mkdir and both copy directions', as
   await deliverHostMessage(page, { type: 'copy-progress', progress: null });
 });
 
+test('FTP Delete reports an unverified folder deletion even after a refresh', async ({ page }) => {
+  await connectMockedFtp(page);
+  await markMockFtpConnected(page);
+  const remote = page.locator('bm-file-pane').nth(1);
+  await remote.getByRole('button', { name: /^folder/ }).click();
+  const request = waitForHostMessage(page, 'delete');
+  await page.getByRole('button', { name: 'Delete', exact: true }).click();
+  expect(await request).toMatchObject({ pane: 'remote', paths: ['/folder'] });
+  await deliverHostMessage(page, {
+    type: 'show-message', requestId: 'delete-folder', title: 'Delete selected items?', message: 'Delete /folder?',
+    severity: 'warning', cancelLabel: 'Cancel', confirmLabel: 'Delete', confirmTone: 'danger'
+  });
+  const result = waitForHostMessage(page, 'message-dialog-result');
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Delete' }).click();
+  expect(await result).toEqual({ type: 'message-dialog-result', requestId: 'delete-folder', confirmed: true });
+  await deliverHostMessage(page, { type: 'delete-started' });
+  await expect(page.locator('.status-message')).toHaveText('Deleting selected items…');
+  await deliverHostMessage(page, { type: 'error', operation: 'delete', error: 'The server still lists /folder.' });
+  await deliverHostMessage(page, { type: 'data', connected: true, remoteEntries });
+  const error = page.getByRole('alertdialog', { name: 'Delete failed' });
+  await expect(error).toContainText('The server still lists /folder.');
+  await error.getByRole('button', { name: 'OK' }).click();
+  await expect(remote.getByRole('button', { name: /^folder/ })).toBeVisible();
+  expect(await getHostMessages(page, 'delete')).toHaveLength(1);
+});
+
+test('Rename sits between Copy and Mkdir and follows the renamed local file', async ({ page }) => {
+  const actions = page.locator('.function-actions button');
+  await expect(actions).toHaveText(['View', 'Copy', 'Rename', 'Mkdir', 'Delete']);
+  const rename = page.getByRole('button', { name: 'Rename', exact: true });
+  await expect(rename).toBeDisabled();
+  const filter = page.getByRole('searchbox', { name: 'Filter local files' });
+  await filter.fill('alpha');
+  await page.getByRole('button', { name: /alpha\.txt/ }).click();
+  const request = waitForHostMessage(page, 'rename');
+  await rename.click();
+  expect(await request).toMatchObject({ pane: 'local', path: '/workspace/alpha.txt' });
+  await deliverHostMessage(page, {
+    type: 'show-message', requestId: 'rename-local', title: 'Rename', message: 'New name',
+    name: 'alpha.txt', cancelLabel: 'Cancel', confirmLabel: 'Rename'
+  });
+  const dialog = page.getByRole('dialog', { name: 'Rename' });
+  const input = dialog.getByRole('textbox', { name: 'New name' });
+  const confirm = dialog.getByRole('button', { name: 'Rename' });
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue('alpha.txt');
+  await expect(confirm).toBeDisabled();
+  await expect(confirm).toHaveCSS('background-color', 'rgb(229, 183, 93)');
+  await page.keyboard.type('new.txt');
+  await expect(input).toHaveValue('new.txt');
+  await confirm.hover();
+  await expect(confirm).toHaveCSS('background-color', 'rgb(229, 183, 93)');
+  const response = waitForHostMessage(page, 'message-dialog-result');
+  await confirm.click();
+  expect(await response).toMatchObject({ requestId: 'rename-local', confirmed: true, name: 'new.txt' });
+  await expect(dialog).toBeHidden();
+  const renamed = { ...localEntries[1], name: 'new.txt', path: '/workspace/new.txt' };
+  await deliverHostMessage(page, { type: 'data', localEntries: [renamed, localEntries[2]] });
+  await deliverHostMessage(page, { type: 'renamed', pane: 'local', path: renamed.path });
+  await expect(filter).toHaveValue('');
+  await expect(page.getByRole('button', { name: /new\.txt/ })).toHaveClass(/selected/);
+  await page.getByRole('button', { name: /beta\.txt/ }).click({ modifiers: ['Meta'] });
+  await expect(rename).toBeDisabled();
+  await page.keyboard.press('F2');
+  expect(await getHostMessages(page, 'rename')).toHaveLength(1);
+});
+
+test('Rename via F2 targets a remote folder and ignores text inputs', async ({ page }) => {
+  await connectMockedFtp(page);
+  await markMockFtpConnected(page);
+  const folder = page.locator('bm-file-pane').nth(1).getByRole('button', { name: /^folder/ });
+  await folder.click();
+  await page.getByRole('searchbox', { name: 'Filter remote files' }).press('F2');
+  expect(await getHostMessages(page, 'rename')).toHaveLength(0);
+  const request = waitForHostMessage(page, 'rename');
+  await folder.press('F2');
+  expect(await request).toMatchObject({ pane: 'remote', path: '/folder' });
+});
+
+test('Rename validates a single name and supports Cancel, Escape and Enter', async ({ page }) => {
+  for (const action of ['Cancel', 'Escape', 'Enter']) {
+    await deliverHostMessage(page, {
+      type: 'show-message', requestId: action, title: 'Rename', message: 'New name',
+      name: 'folder', cancelLabel: 'Cancel', confirmLabel: 'Rename'
+    });
+    const dialog = page.getByRole('dialog', { name: 'Rename' });
+    const input = dialog.getByRole('textbox', { name: 'New name' });
+    for (const invalid of ['', '..', 'a/b', 'a\\b']) {
+      await input.fill(invalid);
+      await expect(dialog.getByRole('button', { name: 'Rename' })).toBeDisabled();
+    }
+    await input.fill('renamed');
+    const result = waitForHostMessage(page, 'message-dialog-result');
+    if (action === 'Cancel') {
+      await page.keyboard.press('Tab');
+      const cancel = dialog.getByRole('button', { name: 'Cancel' });
+      await expect(cancel).toBeFocused();
+      await cancel.click();
+    } else await input.press(action);
+    expect(await result).toEqual({ type: 'message-dialog-result', requestId: action, confirmed: action === 'Enter',
+      ...(action === 'Enter' ? { name: 'renamed' } : {}) });
+    await expect(dialog).toBeHidden();
+  }
+});
+
+test('Mkdir opens an empty name field and keeps Create gold', async ({ page }) => {
+  await page.getByRole('button', { name: 'Mkdir' }).click();
+  await deliverHostMessage(page, {
+    type: 'show-message', requestId: 'mkdir', title: 'New folder', message: 'Folder name',
+    name: '', hint: '/workspace', cancelLabel: 'Cancel', confirmLabel: 'Create'
+  });
+  const dialog = page.getByRole('dialog', { name: 'New folder' });
+  const input = dialog.getByRole('textbox', { name: 'Folder name' });
+  const create = dialog.getByRole('button', { name: 'Create' });
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue('');
+  await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeVisible();
+  await expect(create).toBeDisabled();
+  await expect(create).toHaveCSS('background-color', 'rgb(229, 183, 93)');
+  await expect(create).toHaveCSS('opacity', '1');
+  await input.fill(' .. ');
+  await expect(create).toBeDisabled();
+  await input.fill('New projects');
+  await create.hover();
+  await expect(create).toHaveCSS('background-color', 'rgb(229, 183, 93)');
+  const result = waitForHostMessage(page, 'message-dialog-result');
+  await create.click();
+  expect(await result).toMatchObject({ requestId: 'mkdir', confirmed: true, name: 'New projects' });
+  await expect(dialog).toBeHidden();
+});
+
 test('Mkdir is disabled for disconnected FTP and sends the selected pane contract', async ({ page }) => {
   const mkdir = page.getByRole('button', { name: 'Mkdir' });
   await expect(mkdir).toBeEnabled();

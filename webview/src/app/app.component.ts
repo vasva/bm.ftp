@@ -39,6 +39,7 @@ interface HostMessage {
   cancelLabel?: string;
   confirmLabel?: string;
   confirmTone?: 'primary' | 'danger';
+  name?: string;
   tableRows?: MessageDialogTableRow[];
   renamedItems?: MessageDialogTableRow[];
   confirmed?: boolean;
@@ -66,6 +67,7 @@ interface MessageDialogState {
   cancelLabel: string;
   confirmLabel: string;
   confirmTone: 'primary' | 'danger';
+  name?: string;
   tableRows?: MessageDialogTableRow[];
   requestId?: string;
 }
@@ -90,6 +92,7 @@ export class AppComponent implements OnInit, OnDestroy {
   @ViewChild('remotePane') private remotePane?: FilePaneComponent;
   private removeMessageListener?: () => void;
   private readonly handleKeydown = (event: KeyboardEvent) => {
+    if (this.modalOpen && event.target instanceof HTMLElement && event.target.closest('bm-message-dialog')) return;
     if (blockBackgroundKeydown(this.modalOpen, event)) return;
     const editableTarget = isEditableTarget(event.target);
     const focusedPane = event.target instanceof HTMLElement
@@ -106,6 +109,11 @@ export class AppComponent implements OnInit, OnDestroy {
       return;
     }
     if (!editableTarget) {
+      if (event.key === 'F2' && !event.repeat && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+        event.preventDefault();
+        this.renameSelected();
+        return;
+      }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
         event.preventDefault();
         (this.activePane === 'local' ? this.localPane : this.remotePane)?.focusSearch();
@@ -211,10 +219,10 @@ export class AppComponent implements OnInit, OnDestroy {
     return formatForgetConnectionMessage(profile);
   }
 
-  closeMessageDialog(confirmed: boolean): void {
+  closeMessageDialog(confirmed: boolean, name?: string): void {
     const dialog = this.messageDialog;
     this.messageDialog = this.queuedMessageDialogs.shift() ?? null;
-    if (dialog?.requestId) this.bridge.postMessage({ type: 'message-dialog-result', requestId: dialog.requestId, confirmed });
+    if (dialog?.requestId) this.bridge.postMessage({ type: 'message-dialog-result', requestId: dialog.requestId, confirmed, ...(name !== undefined ? { name } : {}) });
   }
 
   private enqueueMessageDialog(dialog: MessageDialogState): void {
@@ -268,7 +276,12 @@ export class AppComponent implements OnInit, OnDestroy {
     return this.copy.canCopy(this.connected, this.busy, this.getSelection(pane), this.filteredEntries(pane).map((entry) => entry.path));
   }
 
-  canDelete(pane: Pane): boolean {
+  canRename(pane: Pane): boolean {
+    const loading = pane === 'local' ? this.localLoading : this.remoteLoading;
+    return !loading && this.getSelection(pane).length === 1 && this.canModifySelection(pane);
+  }
+
+  canModifySelection(pane: Pane): boolean {
     if (this.busy || (pane === 'remote' && !this.connected)) return false;
     const selectedPaths = this.getSelection(pane);
     const visiblePaths = new Set(this.filteredEntries(pane).map((entry) => entry.path));
@@ -315,9 +328,16 @@ export class AppComponent implements OnInit, OnDestroy {
     this.bridge.postMessage(request);
   }
 
+  renameSelected(): void {
+    const pane = this.activePane;
+    if (!this.canRename(pane)) return;
+    this.error = '';
+    this.bridge.postMessage({ type: 'rename', pane, path: this.getSelection(pane)[0] });
+  }
+
   deleteSelected(): void {
     const pane = this.activePane;
-    if (!this.canDelete(pane)) return;
+    if (!this.canModifySelection(pane)) return;
     const paths = [...this.getSelection(pane)];
     this.error = '';
     this.busy = true;
@@ -388,6 +408,15 @@ export class AppComponent implements OnInit, OnDestroy {
       this.remoteLoading = false;
       this.reconcilePaneSelection('remote');
     }
+    if (message.type === 'delete-started') this.status = 'Deleting selected items…';
+    if (message.type === 'renamed' && message.pane && message.path) {
+      const { pane, path } = message;
+      const entries = pane === 'local' ? this.localEntries : this.remoteEntries;
+      if (entries.some((entry) => entry.path === path)) {
+        if (!this.filteredEntries(pane).some((entry) => entry.path === path)) this.updateSearch(pane, '');
+        this.setSelection(pane, [path], path);
+      }
+    }
     if (message.profile) {
       this.profile = {
         host: message.profile.host ?? this.profile.host,
@@ -399,6 +428,7 @@ export class AppComponent implements OnInit, OnDestroy {
     if (message.connected !== undefined) this.connected = message.connected;
     if (message.type === 'show-message') {
       this.enqueueMessageDialog({
+        name: message.name,
         title: message.title ?? 'Message',
         message: message.message ?? '',
         hint: message.hint ?? '',
@@ -480,6 +510,7 @@ function errorTitleFor(operation?: string): string {
     case 'connect': return 'Server connection failed';
     case 'forget-connection': return 'Could not forget saved connection';
     case 'copy': return 'Copy failed';
+    case 'rename': return 'Rename failed';
     case 'delete': return 'Delete failed';
     case 'create-folder': return 'Could not create folder';
     case 'open-file': return 'Could not open file';

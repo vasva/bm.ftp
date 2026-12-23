@@ -21,7 +21,8 @@
   </main>
 
   <bm-commander-footer [status]="status" [error]="error" [canView]="canOpen(activePane)" [canCopy]="canCopy(activePane)"
-    [canCreateFolder]="activePane !== 'remote' || connected" [canDelete]="canDelete(activePane)"
+    [canRename]="canRename(activePane)" (renameRequested)="renameSelected()"
+    [canCreateFolder]="activePane !== 'remote' || connected" [canDelete]="canModifySelection(activePane)"
     (viewRequested)="openSelected(activePane)" (copyRequested)="copySelected()"
     (createFolderRequested)="createFolder(activePane)" (deleteRequested)="deleteSelected()"></bm-commander-footer>
 </div>
@@ -31,9 +32,9 @@
 @if (copyProgress; as transfer) { <bm-copy-progress [progress]="transfer"></bm-copy-progress> }
 
 @if (messageDialog; as dialog) {
-  <bm-message-dialog [title]="dialog.title" [message]="dialog.message" [hint]="dialog.hint"
+  <bm-message-dialog [originalName]="dialog.name" [title]="dialog.title" [message]="dialog.message" [hint]="dialog.hint"
     [severity]="dialog.severity" [cancelLabel]="dialog.cancelLabel" [confirmLabel]="dialog.confirmLabel"
-    [confirmTone]="dialog.confirmTone" [tableRows]="dialog.tableRows ?? []" (confirmed)="closeMessageDialog(true)"
+    [confirmTone]="dialog.confirmTone" [tableRows]="dialog.tableRows ?? []" (confirmed)="closeMessageDialog(true, $event)"
     (cancelled)="closeMessageDialog(false)"></bm-message-dialog>
 }
 

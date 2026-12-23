@@ -48,6 +48,7 @@ interface PanelMessage {
 type MessageDialogSeverity = 'info' | 'warning' | 'error';
 
 interface MessageDialogOptions {
+  name?: string;
   title: string;
   message: string;
   hint?: string;
@@ -159,7 +160,7 @@ export class CommanderPanel {
       if (!panel.isGrantSessionCurrent(sessionId, connectionRevision) || panel.agentAccessRevision !== accessRevision) throw new Error('Agent access or the FTP session changed while access was being granted. Try again.');
       const confirmed = await panel.showMessageDialog({
         title: 'Allow AI agent access?',
-        message: `Allow the agent to list, search, and read text files under local filesystem root '${localRoot}' and FTP root '/'${remoteConnected ? ' on the connected server' : ' on any server connected later'}? Local and remote text contents may be sent to the AI model. The agent can navigate panes, change selections, and request downloads into the local root; each download requires your confirmation. It cannot upload or delete files through this access. Access remains authorized across FTP connections until revoked or bm.ftp closes.`,
+        message: `Allow the agent to list, search, and read text files under local filesystem root '${localRoot}' and FTP root '/'${remoteConnected ? ' on the connected server' : ' on any server connected later'}? Local and remote text contents may be sent to the AI model. The agent can navigate panes, change selections, request downloads into the local root and request local or remote renames. Each download and rename requires your confirmation. It cannot upload or delete files through this access. Access remains authorized across FTP connections until revoked or bm.ftp closes.`,
         severity: 'warning', cancelLabel: 'Cancel', confirmLabel: 'Grant agent access'
       });
       if (!confirmed) return;
@@ -225,7 +226,7 @@ export class CommanderPanel {
   private localRevision = 0;
   private remoteRevision = 0;
   private readonly agentUiRequests = new Map<string, (message: PanelMessage) => void>();
-  private readonly messageDialogRequests = new Map<string, (confirmed: boolean) => void>();
+  private readonly messageDialogRequests = new Map<string, (confirmed: boolean, name?: string) => void>();
   private readonly pendingMessageDialogs: PanelMessage[] = [];
   private readonly agentCopyJobs = new Map<string, AgentCopyJob>();
   private webviewReady = false;
@@ -245,7 +246,7 @@ export class CommanderPanel {
         const resolve = this.messageDialogRequests.get(message.requestId);
         if (resolve) {
           this.messageDialogRequests.delete(message.requestId);
-          resolve(message.confirmed === true);
+          resolve(message.confirmed === true, message.name);
         }
         return;
       }
@@ -351,6 +352,9 @@ export class CommanderPanel {
           break;
         case 'create-folder':
           await this.createFolder(message.pane);
+          break;
+        case 'rename':
+          await this.renameEntry(message.pane, message.path);
           break;
         case 'open-file':
           await this.openFile(message.pane, message.path);
@@ -805,15 +809,68 @@ export class CommanderPanel {
     return conflicts;
   }
 
+  private async renameEntry(pane: Pane | undefined, requestedPath: string | undefined): Promise<void> {
+    if ((pane !== 'local' && pane !== 'remote') || !requestedPath) throw new Error('Select a file or folder to rename.');
+    if (pane === 'remote') this.requireConnection();
+    const directory = pane === 'local' ? path.resolve(this.localPath) : normalizeRemotePath(this.remotePath);
+    const revision = pane === 'local' ? this.localRevision : this.remoteRevision;
+    const connectionRevision = this.connectionRevision;
+    const client = this.client;
+    const check = (): void => {
+      if (this.disposed || (pane === 'local'
+        ? this.localRevision !== revision || path.resolve(this.localPath) !== directory
+        : this.remoteRevision !== revision || normalizeRemotePath(this.remotePath) !== directory || !this.connected || this.connectionRevision !== connectionRevision || this.client !== client)) {
+        throw new Error('The pane or connection changed while renaming. Try again.');
+      }
+    };
+    const [target] = await this.getSelectedTargets(pane, [requestedPath]);
+    check();
+    const { confirmed, name } = await this.requestDialog({
+      title: 'Rename', message: 'New name', name: target.name, cancelLabel: 'Cancel', confirmLabel: 'Rename'
+    });
+    if (this.disposed || !confirmed || typeof name !== 'string' || name === target.name) return;
+    check();
+    const error = validateRename(pane, name);
+    if (error) throw new Error(error);
+    const destination = pane === 'local' ? path.join(directory, name) : posix.join(directory, name);
+    if (pane === 'local') {
+      const [current] = await this.getSelectedTargets(pane, [target.path]);
+      check();
+      if (current.kind !== target.kind) throw new Error('The selected item changed while renaming. Try again.');
+    } else {
+      const entries = await client.list(directory);
+      check();
+      const current = entries.find((entry) => entry.name === target.name);
+      if (!current || (current.isDirectory && !current.isSymbolicLink ? 'directory' : 'file') !== target.kind) throw new Error('The selected item changed while renaming. Try again.');
+      if (entries.some((entry) => entry.name === name)) throw new Error('An item with that name already exists.');
+    }
+    await this.applyRename(pane, target.path, destination);
+  }
+
+  private async applyRename(pane: Pane, source: string, destination: string): Promise<void> {
+    if (pane === 'local') await vscode.workspace.fs.rename(vscode.Uri.file(source), vscode.Uri.file(destination), { overwrite: false });
+    else await this.client.rename(source, destination);
+    const visible = pane === 'local' ? path.dirname(source) === this.localPath : posix.dirname(source) === this.remotePath;
+    if (visible) {
+      await this.refreshPane(pane);
+      this.post({ type: 'renamed', pane, path: destination });
+    }
+  }
+
   private async createFolder(pane: Pane | undefined): Promise<void> {
     if (!pane) return;
     if (pane === 'remote') this.requireConnection();
-    const name = await vscode.window.showInputBox({
-      prompt: `Create a folder in ${pane === 'local' ? this.localPath : this.remotePath}`,
-      placeHolder: 'Folder name',
-      validateInput: validateFolderName
+    const directory = pane === 'local' ? this.localPath : this.remotePath;
+    const connectionRevision = this.connectionRevision;
+    const { confirmed, name } = await this.requestDialog({
+      title: 'New folder', message: 'Folder name', name: '', hint: directory, cancelLabel: 'Cancel', confirmLabel: 'Create'
     });
-    if (this.disposed || name === undefined) return;
+    if (this.disposed || !confirmed || typeof name !== 'string') return;
+    if (pane === 'local' ? this.localPath !== directory : this.remotePath !== directory || this.connectionRevision !== connectionRevision) {
+      throw new Error('The pane or connection changed. Try again.');
+    }
+    const error = validateFolderName(name);
+    if (error) throw new Error(error);
     const folderName = name.trim();
 
     if (pane === 'local') {
@@ -829,7 +886,7 @@ export class CommanderPanel {
     if (!pane) throw new Error('Choose a file panel before deleting.');
     if (pane === 'remote') this.requireConnection();
 
-    const targets = await this.getDeleteTargets(pane, requestedPaths);
+    const targets = await this.getSelectedTargets(pane, requestedPaths);
     if (this.disposed) return;
     const names = targets.slice(0, 8).map((target) => target.kind === 'directory' ? `${target.name}/` : target.name);
     if (targets.length > names.length) names.push(`… and ${targets.length - names.length} more`);
@@ -849,7 +906,8 @@ export class CommanderPanel {
     if (this.disposed) return;
     if (!confirmation) return this.reportTransfer('Deletion cancelled.');
 
-    const confirmedTargets = await this.getDeleteTargets(pane, requestedPaths);
+    this.post({ type: 'delete-started' });
+    const confirmedTargets = await this.getSelectedTargets(pane, requestedPaths);
     if (this.disposed) return;
     if (confirmedTargets.some((target, index) => target.path !== targets[index]?.path || target.kind !== targets[index]?.kind)) {
       throw new Error('The selected items changed while confirmation was open. Refresh the folder and try again.');
@@ -872,17 +930,35 @@ export class CommanderPanel {
       }
     }
 
-    await this.reportTransfer(`Deleted ${deleted} item${deleted === 1 ? '' : 's'} from ${pane === 'local' ? 'local folder' : 'FTP folder'}.`);
+    const transfer = `Deleted ${deleted} item${deleted === 1 ? '' : 's'} from ${pane === 'local' ? 'local folder' : 'FTP folder'}.`;
+    if (pane === 'local') return this.reportTransfer(transfer);
+
+    let remoteEntries: FileEntry[];
+    try {
+      remoteEntries = mapRemoteEntries(await this.client.list(location), location);
+    } catch (error) {
+      if (this.client.closed) this.markConnectionLost();
+      return this.post({ type: 'error', operation: 'delete',
+        error: `Could not verify deletion in '${location}': ${errorMessage(error)}. Check the folder before retrying.` });
+    }
+    const listed = new Set(remoteEntries.map((entry) => entry.path));
+    const remaining = confirmedTargets.filter((target) => listed.has(target.path));
+    if (remaining.length) {
+      const paths = remaining.slice(0, 8).map((target) => target.path).join('\n');
+      return this.post({ type: 'error', operation: 'delete', remotePath: location, remoteEntries,
+        error: `The server still lists ${remaining.length} of ${confirmedTargets.length} selected items after deletion:\n${paths}\n\nSome contents may already have been deleted. Refresh the folder before retrying.` });
+    }
+    this.post({ type: 'data', remotePath: location, remoteEntries, connected: this.connected, transfer });
   }
 
-  private async getDeleteTargets(pane: Pane, requestedPaths: string[]): Promise<Array<{ name: string; path: string; kind: FileEntry['kind'] }>> {
+  private async getSelectedTargets(pane: Pane, requestedPaths: string[]): Promise<Array<{ name: string; path: string; kind: FileEntry['kind'] }>> {
     if (!requestedPaths.length) throw new Error('Select at least one file or folder to delete.');
     const directory = pane === 'local' ? path.resolve(this.localPath) : normalizeRemotePath(this.remotePath);
     const paths = [...new Set(requestedPaths.map((requestedPath) => {
       if (typeof requestedPath !== 'string' || !requestedPath) throw new Error('The selection contains an invalid path.');
       const target = pane === 'local' ? path.resolve(requestedPath) : normalizeRemotePath(requestedPath);
       const parent = pane === 'local' ? path.dirname(target) : posix.dirname(target);
-      if (target === directory || parent !== directory) throw new Error('Only items directly inside the current folder can be deleted.');
+      if (target === directory || parent !== directory) throw new Error('Select only items directly inside the current folder.');
       return target;
     }))];
 
@@ -1091,7 +1167,7 @@ export class CommanderPanel {
     const bridge = this.agentBridge;
     const params = request.params;
     if (request.method === 'get_session') {
-      return { sessionId: this.agentSessionId, mcpAvailable: true, connected: true, remoteConnected: this.connected, remoteAccessGranted: this.remoteAccessGranted, protocol: this.connected ? this.profile?.protocol : undefined, allowedRoot: this.agentRoot, localRoot: this.localAgentRoot, capabilities: [...(this.remoteAccessGranted ? ['list_directory', 'list_remote_directory', 'select_remote_files', 'search_files', 'read_file', ...(this.localAgentRoot ? ['download_to_local', 'copy_to_local', 'get_copy_status', 'cancel_copy'] : [])] : []), ...(this.localAgentRoot ? ['get_local_pane', 'list_local_directory', 'select_local_files', 'find_local_directories', 'navigate_local', 'search_local_text_and_select', 'read_local_file'] : [])], limits: { maxDirectoryEntries: 1000, maxSearchDepth: 8, maxSearchDirectories: 2000, maxSearchResults: 1000, maxReadBytes: 1048576, maxReadLines: 400 } };
+      return { sessionId: this.agentSessionId, mcpAvailable: true, connected: true, remoteConnected: this.connected, remoteAccessGranted: this.remoteAccessGranted, protocol: this.connected ? this.profile?.protocol : undefined, allowedRoot: this.agentRoot, localRoot: this.localAgentRoot, capabilities: [...(this.localAgentRoot || this.remoteAccessGranted ? ['rename'] : []), ...(this.remoteAccessGranted ? ['list_directory', 'list_remote_directory', 'select_remote_files', 'search_files', 'read_file', ...(this.localAgentRoot ? ['download_to_local', 'copy_to_local', 'get_copy_status', 'cancel_copy'] : [])] : []), ...(this.localAgentRoot ? ['get_local_pane', 'list_local_directory', 'select_local_files', 'find_local_directories', 'navigate_local', 'search_local_text_and_select', 'read_local_file'] : [])], limits: { maxDirectoryEntries: 1000, maxSearchDepth: 8, maxSearchDirectories: 2000, maxSearchResults: 1000, maxReadBytes: 1048576, maxReadLines: 400 } };
     }
     if (params.sessionId !== this.agentSessionId) {
       const message = 'The FTP session changed. Initialize the agent connection again.';
@@ -1128,6 +1204,9 @@ export class CommanderPanel {
       return this.handleLocalAgentRequest(request.method, params, bridge);
     }
     const connectionRevision = this.connectionRevision;
+    if (request.method === 'rename') {
+      return this.enqueue(() => this.renameAgentEntry(request, bridge, connectionRevision));
+    }
     if (request.method === 'download_to_local') {
       return this.enqueue(async () => {
         try {
@@ -1173,6 +1252,65 @@ export class CommanderPanel {
 
   private resolveAgentPath(requested: string): string {
     return resolveGrantedRemotePath(this.agentRoot, requested);
+  }
+
+  private async renameAgentEntry({ params, signal }: AgentRequest, bridge: AgentBridge, revision: number): Promise<{ pane: Pane; path: string }> {
+    const { pane, path: requested, newName, sessionId } = params;
+    if ((pane !== 'local' && pane !== 'remote') || typeof requested !== 'string' || !requested || typeof newName !== 'string' || newName.length > 255) {
+      throw new Error('Provide a pane, source path and new name.');
+    }
+    const error = validateRename(pane, newName);
+    if (error) throw new Error(error);
+    const root = pane === 'local' ? this.localAgentRoot : this.agentRoot;
+    if (!root) throw new Error('Agent access has not been granted.');
+    const grantId = this.localAgentGrantId;
+    const check = (): void => {
+      if (signal?.aborted) throw new Error('Rename cancelled.');
+      if (pane === 'remote') {
+        this.requireRemoteAgentGrant(bridge, sessionId, revision);
+        if (this.agentRoot !== root) throw new Error('The FTP root changed.');
+      } else {
+        this.requireAgentGrant(bridge, sessionId);
+        if (this.localAgentRoot !== root || this.localAgentGrantId !== grantId) throw new Error('Local agent access changed.');
+      }
+    };
+    check();
+    const paths = pane === 'local' ? path : posix;
+    const source = pane === 'local' ? await this.resolveLocalAgentPath(root, requested) : this.resolveAgentPath(requested);
+    const directory = paths.dirname(source);
+    const name = paths.basename(source);
+    if (source === root || name === newName || !isSafeRemoteName(name)) throw new Error('Choose an item below the granted root and a different name.');
+    if (isSensitiveAgentFilename(name) || isSensitiveAgentFilename(newName)) throw new Error('Sensitive file is blocked.');
+    const destination = paths.join(directory, newName);
+    const inspect = async (): Promise<FileEntry['kind']> => {
+      check();
+      const current = pane === 'local' ? this.localPath : this.remotePath;
+      if (current === source || current.startsWith(source + paths.sep)) throw new Error('Navigate out of this folder before renaming it.');
+      if (pane === 'local') {
+        if (await this.resolveLocalAgentPath(root, source) !== source) throw new Error('The local path changed.');
+        const stat = await fs.lstat(source);
+        if (!stat.isFile() && !stat.isDirectory()) throw new Error('Choose a regular file or folder.');
+        if ((await fs.readdir(directory)).includes(newName)) throw new Error('An item with that name already exists.');
+        return stat.isDirectory() ? 'directory' : 'file';
+      }
+      await this.assertAgentDirectoryPath(directory, bridge, sessionId, revision);
+      const entries = await this.client.list(directory);
+      const entry = entries.find((item) => item.name === name);
+      if (!entry || entry.isSymbolicLink || !(entry.isFile || entry.isDirectory)) throw new Error('Choose a regular remote file or folder.');
+      if (entries.some((item) => item.name === newName)) throw new Error('An item with that name already exists.');
+      return entry.isDirectory ? 'directory' : 'file';
+    };
+    const kind = await inspect();
+    check();
+    const confirmed = await this.showMessageDialog({
+      title: 'Allow agent rename?', message: `Rename this ${pane} ${kind} in ${directory}?`,
+      tableRows: [{ originalName: name, newName }], severity: 'warning', cancelLabel: 'Cancel', confirmLabel: 'Rename'
+    }, signal);
+    if (!confirmed) throw new Error('Rename cancelled.');
+    if (await inspect() !== kind) throw new Error('The selected item changed while renaming.');
+    check();
+    await this.applyRename(pane, source, destination);
+    return { pane, path: pane === 'remote' ? this.toAgentPath(destination) : destination };
   }
 
   private async downloadAgentSelection(params: Record<string, unknown>, bridge: AgentBridge, revision: number, signal?: AbortSignal, onProgress?: (progress: AgentProgress) => void): Promise<unknown> {
@@ -1723,14 +1861,18 @@ export class CommanderPanel {
     await this.refresh(transfer);
   }
 
-  private showMessageDialog(options: MessageDialogOptions, signal?: AbortSignal): Promise<boolean> {
-    if (this.disposed) return Promise.resolve(false);
+  private async showMessageDialog(options: MessageDialogOptions, signal?: AbortSignal): Promise<boolean> {
+    return (await this.requestDialog(options, signal)).confirmed;
+  }
+
+  private requestDialog(options: MessageDialogOptions, signal?: AbortSignal): Promise<{ confirmed: boolean; name?: string }> {
+    if (this.disposed) return Promise.resolve({ confirmed: false });
     const requestId = randomBytes(16).toString('hex');
     const message: PanelMessage = {
       type: 'show-message', requestId, title: options.title, message: options.message,
       hint: options.hint, severity: options.severity ?? 'info', cancelLabel: options.cancelLabel ?? '',
       confirmLabel: options.confirmLabel ?? 'OK', confirmTone: options.confirmTone ?? 'primary',
-      tableRows: options.tableRows
+      tableRows: options.tableRows, name: options.name
     };
     return new Promise((resolve) => {
       const abort = (): void => {
@@ -1738,11 +1880,14 @@ export class CommanderPanel {
         const pending = this.pendingMessageDialogs.findIndex((item) => item.requestId === requestId);
         if (pending >= 0) this.pendingMessageDialogs.splice(pending, 1);
         else this.post({ type: 'dismiss-message', requestId });
-        resolve(false);
+        resolve({ confirmed: false });
       };
-      if (signal?.aborted) { resolve(false); return; }
+      if (signal?.aborted) { resolve({ confirmed: false }); return; }
       signal?.addEventListener('abort', abort, { once: true });
-      this.messageDialogRequests.set(requestId, (value) => { signal?.removeEventListener('abort', abort); resolve(value); });
+      this.messageDialogRequests.set(requestId, (confirmed, name) => {
+        signal?.removeEventListener('abort', abort);
+        resolve({ confirmed, name });
+      });
       if (this.webviewReady) this.post(message);
       else this.pendingMessageDialogs.push(message);
     });
@@ -1880,6 +2025,14 @@ function mapRemoteEntries(entries: RemoteEntry[], directory: string): FileEntry[
       modifiedTime: entry.modifiedAt?.getTime()
     }))
     .sort(sortEntries);
+}
+
+function validateRename(pane: Pane, value: string): string | undefined {
+  if (!value.trim() || !isSafeRemoteName(value)) return 'Enter a single valid file or folder name.';
+  if (pane === 'local' && process.platform === 'win32' && (/[<>:"|?*]|[. ]$/.test(value) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(value))) {
+    return 'Enter a valid Windows file or folder name.';
+  }
+  return undefined;
 }
 
 function errorMessage(error: unknown): string {

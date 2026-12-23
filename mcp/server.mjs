@@ -112,6 +112,7 @@ async function toolCall(method, params, context = {}) {
 const server = new McpServer({ name: 'bm.ftp', version: '0.2.0' }, {
   instructions: [
     'Use get_session first and use only the remote and local roots it reports. FTP file and directory paths are relative to allowedRoot.',
+    'Use rename for one local or remote file or folder. Provide the original path and a new basename only. The user must confirm in bm.ftp.',
     'When the user asks to copy a remote folder to the local machine, use copy_to_local with the folder path once in paths. It recursively copies that folder and all descendants; do not enumerate its files, read them individually, split the copy into per-file calls, or claim the tool only supports files. download_to_local is an equivalent alias.',
     'The destination must be an existing local directory within localRoot. If the user does not name a destination, use the current directory returned by get_local_pane.',
     'copy_to_local starts a background copy and returns a jobId immediately. Call get_copy_status with that jobId until it reports completed, cancelled, or failed; do not mistake queued or running for success. Use cancel_copy to request cancellation. download_to_local waits for completion and is subject to the MCP client timeout. The user confirms the transfer and any replacement in bm.ftp. Report completedCount, totalCount, pathsTruncated, or errors accurately.',
@@ -120,6 +121,15 @@ const server = new McpServer({ name: 'bm.ftp', version: '0.2.0' }, {
   ].join('\n')
 });
 const sessionInput = z.object({ sessionId: z.string().min(1) }).strict();
+server.registerTool('rename', {
+  description: 'Request a confirmed rename of one file or folder in place. Use a local path within localRoot or a remote path relative to allowedRoot. The new name must be a single unused basename.',
+  inputSchema: sessionInput.extend({
+    pane: z.enum(['local', 'remote']),
+    path: z.string().min(1),
+    newName: z.string().min(1).max(255).refine((name) => !!name.trim() && name !== '.' && name !== '..' && !/[\\/\x00-\x1f\x7f]/.test(name), 'Provide a single file or folder name.')
+  }).strict(),
+  annotations: { readOnlyHint: false, destructiveHint: true }
+}, (params, context) => toolCall('rename', params, context));
 server.registerTool('download_to_local', {
   description: 'Copy the specified remote files or directories into an existing local directory within the granted local root. Directories are copied recursively with all descendants; pass a folder path once in paths and do not enumerate or copy its files individually. MCP clients should request and surface progress notifications for long calls. The user confirms the planned transfer and any replacement of existing files in bm.ftp. Results contain a count and at most 100 completed paths.',
   inputSchema: sessionInput.extend({ paths: z.array(z.string().min(1)).min(1), destination: z.string().min(1) }).strict(),

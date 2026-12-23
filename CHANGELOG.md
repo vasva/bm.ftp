@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.0 — 2026-12-23
+
+- Added **Rename** and the F2 shortcut for individual files and folders in either pane. The renamed item stays selected.
+- Added the MCP `rename` tool for local and remote items. Each rename requires confirmation in bm.ftp.
+- Rename and Mkdir now use built-in bm.ftp dialogs with gold confirmation buttons. Press Enter to confirm or Escape to cancel.
+- Fixed recursive folder deletion on FTP and FTPS servers that reject `CDUP`.
+- Added a check after remote deletion. If the server still lists a selected item or the folder listing fails, bm.ftp shows an error.
+
 ## 0.1.6 — 2026-11-12
 
 - Allow user-confirmed MCP downloads from the connected server to a granted local destination without overwriting existing files.

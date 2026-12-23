@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 
-test('stdio MCP server exposes read-only FTP tools through the authenticated bridge', async (t) => {
+test('stdio MCP server exposes FTP tools through the authenticated bridge', async (t) => {
   const { Client } = await import('@modelcontextprotocol/client');
   const { StdioClientTransport } = await import('@modelcontextprotocol/client/stdio');
   const endpoint = process.platform === 'win32'
@@ -58,7 +58,7 @@ test('stdio MCP server exposes read-only FTP tools through the authenticated bri
   await client.connect(transport);
 
   const { tools } = await client.listTools();
-  assert.deepEqual(tools.map((tool) => tool.name).sort(), ['cancel_copy', 'copy_to_local', 'download_to_local', 'find_local_directories', 'get_copy_status', 'get_local_pane', 'get_session', 'list_directory', 'list_local_directory', 'list_remote_directory', 'navigate_local', 'read_file', 'read_local_file', 'search_files', 'search_local_text_and_select', 'select_local_files', 'select_remote_files']);
+  assert.deepEqual(tools.map((tool) => tool.name).sort(), ['cancel_copy', 'copy_to_local', 'download_to_local', 'find_local_directories', 'get_copy_status', 'get_local_pane', 'get_session', 'list_directory', 'list_local_directory', 'list_remote_directory', 'navigate_local', 'read_file', 'read_local_file', 'rename', 'search_files', 'search_local_text_and_select', 'select_local_files', 'select_remote_files']);
   assert.match(client.getInstructions(), /use copy_to_local.*recursively copies that folder and all descendants/s);
   assert.match(client.getInstructions(), /get_copy_status.*completed, cancelled, or failed/s);
   assert.match(tools.find((tool) => tool.name === 'copy_to_local').description, /entire folder tree is copied recursively/);
@@ -70,6 +70,15 @@ test('stdio MCP server exposes read-only FTP tools through the authenticated bri
   assert.equal(tools.find((tool) => tool.name === 'select_remote_files').annotations.readOnlyHint, false);
   const session = await client.callTool({ name: 'get_session', arguments: {} });
   assert.equal(session.structuredContent.sessionId, 'session-1');
+  const rename = tools.find((tool) => tool.name === 'rename');
+  assert.equal(rename.annotations.readOnlyHint, false);
+  assert.equal(rename.annotations.destructiveHint, true);
+  const args = { sessionId: 'session-1', pane: 'remote', path: '/old.txt', newName: 'new.txt' };
+  await client.callTool({ name: 'rename', arguments: args });
+  assert.equal(requests.at(-1).method, 'rename');
+  assert.deepEqual(requests.at(-1).params, args);
+  const invalidRename = await client.callTool({ name: 'rename', arguments: { ...args, newName: '../other' } });
+  assert.equal(invalidRename.isError, true);
   const file = await client.callTool({ name: 'read_file', arguments: { sessionId: 'session-1', path: '/README.md' } });
   assert.equal(file.structuredContent.text, 'safe test contents');
   const download = await client.callTool({ name: 'download_to_local', arguments: { sessionId: 'session-1', paths: ['/large'], destination: '/local' } });

@@ -1,5 +1,7 @@
+import * as posix from 'node:path/posix';
 import { Client } from 'basic-ftp';
 import type { ConnectionProfile } from './core';
+import { isSafeRemoteName } from './mcpPolicy';
 import type { ProgressType, RemoteEntry, RemoteTransport } from './remoteTransport';
 
 export class FtpTransport implements RemoteTransport {
@@ -27,7 +29,21 @@ export class FtpTransport implements RemoteTransport {
   size(remotePath: string): Promise<number> { return this.client.size(remotePath); }
   rename(from: string, to: string): Promise<unknown> { return this.client.rename(from, to); }
   remove(remotePath: string): Promise<unknown> { return this.client.remove(remotePath); }
-  removeDir(remotePath: string): Promise<unknown> { return this.client.removeDir(remotePath); }
+  async removeDir(remotePath: string): Promise<void> {
+    if (!remotePath.startsWith('/') || remotePath.split('/').slice(1).some((part) => !part || !isSafeRemoteName(part))) {
+      throw new Error('Choose a valid FTP folder below the server root.');
+    }
+    // Keep the working directory unchanged, including on servers without CDUP.
+    for (const entry of await this.list(remotePath)) {
+      if (entry.name === '.' || entry.name === '..') continue;
+      if (!entry.name || !isSafeRemoteName(entry.name)) throw new Error('The FTP listing contains an invalid name.');
+      const child = posix.join(remotePath, entry.name);
+      if (entry.isSymbolicLink || entry.isFile) await this.remove(child);
+      else if (entry.isDirectory) await this.removeDir(child);
+      else throw new Error(`Cannot safely delete unsupported FTP entry '${child}'.`);
+    }
+    await this.client.removeEmptyDir(remotePath);
+  }
   trackProgress(handler?: (info: { type: ProgressType; bytes: number }) => void): void {
     this.client.trackProgress(handler ? (info) => handler({ type: info.type as ProgressType, bytes: info.bytes }) : undefined);
   }

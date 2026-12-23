@@ -266,9 +266,16 @@ class ReadOnlyFtpServer {
           }
           break;
         }
-        case 'RMD':
-          write(this.writable ? '502 Unsupported fixture command' : '550 Read-only fixture');
+        case 'RMD': {
+          const target = path.resolve(cwd, argument);
+          if (!authenticated) write('530 Log in first');
+          else if (!this.writable) write('550 Read-only fixture');
+          else if (target === '/' || !this.directories.has(target)
+            || [...this.directories].some((child) => child !== target && path.dirname(child) === target)
+            || [...this.files.keys()].some((child) => path.dirname(child) === target)) write('550 Directory unavailable or not empty');
+          else { this.directories.delete(target); write('250 Directory removed'); }
           break;
+        }
         case 'NOOP':
           write('200 No operation');
           break;

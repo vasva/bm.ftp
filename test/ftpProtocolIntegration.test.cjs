@@ -11,7 +11,7 @@ let textProvider;
 let openedText;
 let warningResponse;
 let warningCalls;
-let folderResponse;
+let nameResponse;
 let folderCalls;
 
 const vscodeMock = {
@@ -39,7 +39,7 @@ const vscodeMock = {
     createStatusBarItem() { return { text: '', tooltip: '', command: '', show() {}, hide() {}, dispose() {} }; },
     onDidChangeActiveTextEditor() { return { dispose() {} }; },
     createWebviewPanel() { return activePanel; },
-    async showInputBox(...args) { folderCalls.push(args); return folderResponse; },
+    async showInputBox(...args) { folderCalls.push(args); return undefined; },
     async openTextDocument(uri) { return uri; },
     async showTextDocument(document) { return document; }
   },
@@ -90,6 +90,10 @@ async function createHost(t, port) {
       async postMessage(message) {
         this.messages.push(message);
         if (message.type === 'show-message') {
+          if ((message.title === 'Rename' || message.title === 'New folder')) {
+            queueMicrotask(() => panel.webview.receive({ type: 'message-dialog-result', requestId: message.requestId, confirmed: nameResponse !== undefined, name: nameResponse }));
+            return true;
+          }
           if (message.severity === 'warning') warningCalls.push([message.message, { modal: true }, message.confirmLabel]);
           queueMicrotask(() => panel.webview.receive({
             type: 'message-dialog-result', requestId: message.requestId,
@@ -116,8 +120,8 @@ async function createHost(t, port) {
   openedText = undefined;
   warningResponse = undefined;
   warningCalls = [];
-  folderResponse = undefined;
   folderCalls = [];
+  nameResponse = undefined;
   const readonlyProvider = CommanderPanel.registerReadonlyDocuments();
   t.after(() => readonlyProvider.dispose());
   CommanderPanel.createOrShow(context);
@@ -143,7 +147,7 @@ async function createHost(t, port) {
     get warningCalls() { return warningCalls; },
     get folderCalls() { return folderCalls; },
     setWarningResponse(value) { warningResponse = value; },
-    setFolderResponse(value) { folderResponse = value; }
+    setNameResponse(value) { nameResponse = value; }
   };
 }
 
@@ -257,19 +261,57 @@ test('a denied FTP folder listing leaves the connection usable for the next refr
   assertNoWriteCommands(server);
 });
 
+test('FTP rename preserves file contents and refreshes the remote pane', async (t) => {
+  const content = Buffer.from([0, 1, 255]);
+  const { host, server } = await createWritableFixture(t, { files: { '/old.bin': content } });
+  host.setNameResponse('new.bin');
+  await host.send({ type: 'rename', pane: 'remote', path: '/old.bin' });
+  const dialog = host.messages.find((message) => message.type === 'show-message' && (message.title === 'Rename' || message.title === 'New folder'));
+  assert.equal(dialog.name, 'old.bin');
+  assert.equal(dialog.confirmLabel, 'Rename');
+  assert.equal(dialog.cancelLabel, 'Cancel');
+  assert.equal(host.folderCalls.length, 0);
+  assert.equal(server.files.has('/old.bin'), false);
+  assert.deepEqual(server.files.get('/new.bin'), content);
+  const listing = host.messages.filter((message) => message.remoteEntries).at(-1);
+  assert.ok(listing.remoteEntries.some((entry) => entry.path === '/new.bin'));
+});
+
 test('FTP mkdir creates the requested directory and a denied mkdir reports an error', async (t) => {
   const { server, host } = await createWritableFixture(t, { denyMkdirPaths: ['/denied'] });
-  host.setFolderResponse('created');
+  host.setNameResponse('created');
   await host.send({ type: 'create-folder', pane: 'remote' });
   assert.equal(server.directories.has('/created'), true);
   assert.ok(server.commands.some(({ command, argument }) => command === 'MKD' && argument === 'created'));
   assert.ok(host.messages.some((message) => message.transfer === 'Created folder created.'));
 
-  host.setFolderResponse('denied');
+  host.setNameResponse('denied');
   await host.send({ type: 'create-folder', pane: 'remote' });
   assert.equal(server.directories.has('/denied'), false);
   assert.ok(host.messages.some((message) => message.type === 'error' && message.operation === 'create-folder' && /550|Directory creation denied/i.test(message.error)));
 });
+
+for (const nested of [false, true]) {
+  test(`FTP deletes a confirmed ${nested ? 'nested tree' : 'empty folder'} when CDUP is unsupported`, async (t) => {
+    const directories = nested ? ['/remove', '/remove/sub', '/sibling'] : ['/remove', '/sibling'];
+    const files = nested ? { '/remove/sub/file.txt': Buffer.from('remove'), '/sibling/keep.txt': Buffer.from('keep') } : { '/sibling/keep.txt': Buffer.from('keep') };
+    const { host, server } = await createWritableFixture(t, { directories, files });
+    host.setWarningResponse('Delete');
+    await host.send({ type: 'delete', pane: 'remote', paths: ['/remove'] });
+    assert.ok(host.messages.some((message) => message.type === 'show-message' && message.confirmLabel === 'Delete'));
+    assert.equal(server.directories.has('/remove'), false);
+    assert.equal(server.directories.has('/remove/sub'), false);
+    assert.equal(server.files.has('/remove/sub/file.txt'), false);
+    assert.equal(server.directories.has('/sibling'), true);
+    assert.equal(server.files.get('/sibling/keep.txt').toString(), 'keep');
+    const listing = host.messages.filter((message) => message.remoteEntries).at(-1);
+    assert.ok(!listing.remoteEntries.some((entry) => entry.path === '/remove'));
+    assert.ok(listing.remoteEntries.some((entry) => entry.path === '/sibling'));
+    await host.send({ type: 'refresh', pane: 'remote' });
+    assert.equal(host.instance.connected, true);
+    assert.ok(host.messages.filter((message) => message.remoteEntries).at(-1).remoteEntries.some((entry) => entry.path === '/sibling'));
+  });
+}
 
 test('agent download transfers exact bytes through a real FTP client', async (t) => {
   const content = Buffer.from([0, 1, 2, 254, 255]);
