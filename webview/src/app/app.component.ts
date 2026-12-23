@@ -37,6 +37,7 @@ interface HostMessage {
   hint?: string;
   severity?: MessageDialogSeverity;
   cancelLabel?: string;
+  skipLabel?: string;
   confirmLabel?: string;
   confirmTone?: 'primary' | 'danger';
   name?: string;
@@ -65,6 +66,7 @@ interface MessageDialogState {
   hint: string;
   severity: MessageDialogSeverity;
   cancelLabel: string;
+  skipLabel?: string;
   confirmLabel: string;
   confirmTone: 'primary' | 'danger';
   name?: string;
@@ -92,7 +94,7 @@ export class AppComponent implements OnInit, OnDestroy {
   @ViewChild('remotePane') private remotePane?: FilePaneComponent;
   private removeMessageListener?: () => void;
   private readonly handleKeydown = (event: KeyboardEvent) => {
-    if (this.modalOpen && event.target instanceof HTMLElement && event.target.closest('bm-message-dialog')) return;
+    if (this.modalOpen && event.target instanceof HTMLElement && event.target.closest('bm-message-dialog, bm-copy-progress')) return;
     if (blockBackgroundKeydown(this.modalOpen, event)) return;
     const editableTarget = isEditableTarget(event.target);
     const focusedPane = event.target instanceof HTMLElement
@@ -227,10 +229,19 @@ export class AppComponent implements OnInit, OnDestroy {
     return formatForgetConnectionMessage(profile);
   }
 
-  closeMessageDialog(confirmed: boolean, name?: string): void {
+  closeMessageDialog(confirmed: boolean, name?: string, skipIdentical = false): void {
     const dialog = this.messageDialog;
     this.messageDialog = this.queuedMessageDialogs.shift() ?? null;
-    if (dialog?.requestId) this.bridge.postMessage({ type: 'message-dialog-result', requestId: dialog.requestId, confirmed, ...(name !== undefined ? { name } : {}) });
+    if (dialog?.requestId) this.bridge.postMessage({ type: 'message-dialog-result', requestId: dialog.requestId, confirmed, ...(name !== undefined ? { name } : {}), ...(skipIdentical ? { skipIdentical: true } : {}) });
+  }
+
+  copyRecovery(action: 'retry' | 'cancel'): void {
+    if (action === 'cancel' && this.copyProgress?.transferId) {
+      this.bridge.postMessage({ type: 'cancel-copy', requestId: this.copyProgress.transferId });
+      return;
+    }
+    const requestId = this.copyProgress?.recovery?.requestId;
+    if (requestId) this.bridge.postMessage({ type: 'copy-recovery', requestId, action });
   }
 
   private enqueueMessageDialog(dialog: MessageDialogState): void {
@@ -449,6 +460,7 @@ export class AppComponent implements OnInit, OnDestroy {
         hint: message.hint ?? '',
         severity: message.severity ?? 'info',
         cancelLabel: message.cancelLabel ?? '',
+        skipLabel: message.skipLabel,
         confirmLabel: message.confirmLabel ?? 'OK',
         confirmTone: message.confirmTone ?? 'primary',
         tableRows: message.tableRows ?? [],

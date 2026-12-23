@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.0 — 2026-12-23
+
+- Manual FTP, FTPS and SFTP copies now reconnect after a connection loss and continue from the interrupted item. Completed files stay in place. Choose **Retry now** during the countdown or **Retry** after five unsuccessful attempts.
+- FTP and FTPS reconnects restore the panel folder and the upload destination. The recovery dialog identifies the last FTP command when available.
+- Interrupted uploads restart from the beginning under a fresh temporary name. If the server received the whole file but lost the final reply, bm.ftp checks its contents before reusing it. A warning lists temporary uploads whose removal could not be confirmed.
+- Added **Skip identical** alongside **Cancel** and **Replace all** for manual uploads and downloads. It skips files with the same name and byte size, replaces files of a different size and copies missing files. It does not compare contents or timestamps.
+- Added an **Items processed** progress bar that counts files, folders and skipped items. Byte counters track only data scheduled for transfer.
+- Added **Cancel** with a confirmation prompt during copying. Stopping a transfer keeps completed files and reports how many items remain.
+- Made hover feedback consistent across dialog buttons.
+
 ## 1.0.1 — 2026-12-23
 
 - Changed **Rename** from F2 to F6 in both panes. When Rename handles F6, the shortcut no longer propagates to VS Code.

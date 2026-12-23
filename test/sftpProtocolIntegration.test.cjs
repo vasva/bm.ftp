@@ -85,6 +85,9 @@ async function createHost(t, server) {
       async postMessage(message) {
         this.messages.push(message);
         for (const listener of [...this.messageListeners]) listener(message);
+        if (message.type === 'copy-progress' && message.progress?.recovery?.retryLabel) {
+          queueMicrotask(() => this.receive({ type: 'copy-recovery', requestId: message.progress.recovery.requestId, action: 'retry' }));
+        }
         if (message.type === 'show-message') {
           if ((message.title === 'Rename' || message.title === 'New folder')) {
             Promise.resolve(nameAnswer).then((name) => this.receive({ type: 'message-dialog-result', requestId: message.requestId, confirmed: name !== undefined, name }));
@@ -159,6 +162,27 @@ async function startFixture(t, options = {}) {
   t.after(async () => { await server.close(); await fs.rm(root, { recursive: true, force: true }); });
   return server;
 }
+
+test('manual SFTP download reconnects after the real SSH connection drops', async (t) => {
+  const server = await startFixture(t);
+  await fs.writeFile(server.diskPath('/home/tester/resume.txt'), 'resume');
+  const { host, workspaceRoot } = await createHost(t, server);
+  warningAnswers.push('Trust key and connect');
+  await host.connect(profile(server), server.password);
+  const download = host.client.downloadTo.bind(host.client);
+  let dropped = false;
+  host.client.downloadTo = async (...args) => {
+    if (!dropped) {
+      dropped = true;
+      for (const client of server.clients) client.end();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+    return download(...args);
+  };
+  await host.copy('remote', ['/home/tester/resume.txt']);
+  assert.equal(await fs.readFile(path.join(workspaceRoot, 'resume.txt'), 'utf8'), 'resume');
+  assert.ok(activePanel.webview.messages.some((m) => m.progress?.recovery));
+});
 
 test('agent download transfers exact bytes through a real SFTP client', async (t) => {
   const server = await startFixture(t);
@@ -302,9 +326,9 @@ test('SFTP mkdir denial is recoverable and replacement cancellation/acceptance p
   warningAnswers.push(undefined);
   await host.copy('local', [upload]);
   assert.deepEqual(await fs.readFile(server.diskPath(remoteTarget)), oldRemote);
-  assert.equal(warningPrompts.at(-1)[2], 'Replace');
+  assert.equal(warningPrompts.at(-1)[2], 'Replace all');
 
-  warningAnswers.push('Replace');
+  warningAnswers.push('Replace all');
   await host.copy('local', [upload]);
   assert.deepEqual(await fs.readFile(server.diskPath(remoteTarget)), nextRemote);
   assert.equal((await server.tree('/home/tester')).some((entry) => entry.path.includes('.bmftp-')), false);
@@ -317,14 +341,14 @@ test('SFTP mkdir denial is recoverable and replacement cancellation/acceptance p
   await host.copy('remote', ['/home/tester/download.bin']);
   assert.deepEqual(await fs.readFile(localTarget), oldLocal);
 
-  warningAnswers.push('Replace');
+  warningAnswers.push('Replace all');
   await host.copy('remote', ['/home/tester/download.bin']);
   assert.deepEqual(await fs.readFile(localTarget), nextRemote);
   assert.equal((await fs.readdir(workspaceRoot)).some((name) => name.startsWith('.bmftp-')), false);
 
   const previousRemote = await fs.readFile(server.diskPath(remoteTarget));
   server.sizeAdjustment = 1;
-  warningAnswers.push('Replace');
+  warningAnswers.push('Replace all');
   await assert.rejects(host.copy('local', [upload]), /Upload validation failed/);
   assert.deepEqual(await fs.readFile(server.diskPath(remoteTarget)), previousRemote);
   assert.equal((await server.tree('/home/tester')).some((entry) => entry.path.includes('.bmftp-')), false);
@@ -333,7 +357,7 @@ test('SFTP mkdir denial is recoverable and replacement cancellation/acceptance p
   const incompleteDownload = Buffer.from([0, 3, 4, 5, 6]);
   await fs.writeFile(server.diskPath('/home/tester/download.bin'), incompleteDownload);
   server.shortRead.add('/home/tester/download.bin');
-  warningAnswers.push('Replace');
+  warningAnswers.push('Replace all');
   await assert.rejects(host.copy('remote', ['/home/tester/download.bin']), /Download validation failed/);
   assert.deepEqual(await fs.readFile(localTarget), nextRemote);
   assert.equal((await fs.readdir(workspaceRoot)).some((name) => name.startsWith('.bmftp-')), false);

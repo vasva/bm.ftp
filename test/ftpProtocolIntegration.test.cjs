@@ -89,6 +89,9 @@ async function createHost(t, port) {
       onDidReceiveMessage(listener) { this.receive = listener; return { dispose() {} }; },
       async postMessage(message) {
         this.messages.push(message);
+        if (message.type === 'copy-progress' && message.progress?.recovery?.retryLabel) {
+          queueMicrotask(() => panel.webview.receive({ type: 'copy-recovery', requestId: message.progress.recovery.requestId, action: 'retry' }));
+        }
         if (message.type === 'show-message') {
           if ((message.title === 'Rename' || message.title === 'New folder')) {
             queueMicrotask(() => panel.webview.receive({ type: 'message-dialog-result', requestId: message.requestId, confirmed: nameResponse !== undefined, name: nameResponse }));
@@ -97,7 +100,8 @@ async function createHost(t, port) {
           if (message.severity === 'warning') warningCalls.push([message.message, { modal: true }, message.confirmLabel]);
           queueMicrotask(() => panel.webview.receive({
             type: 'message-dialog-result', requestId: message.requestId,
-            confirmed: warningResponse === message.confirmLabel
+            confirmed: warningResponse === message.confirmLabel || (!!message.skipLabel && warningResponse === message.skipLabel),
+            skipIdentical: !!message.skipLabel && warningResponse === message.skipLabel
           }));
         }
         return true;
@@ -108,13 +112,14 @@ async function createHost(t, port) {
     reveal() {}
   };
   const panel = activePanel;
+  const secrets = new Map();
   const context = {
     extensionUri: { fsPath: path.resolve(__dirname, '..') },
     extensionPath: path.resolve(__dirname, '..'),
     globalStorageUri: { fsPath: path.join(workspaceRoot, 'storage') },
     subscriptions: [],
     globalState: { get() { return undefined; }, async update() {} },
-    secrets: { async get() { return undefined; }, async store() {} }
+    secrets: { async get(key) { return secrets.get(key); }, async store(key, value) { secrets.set(key, value); } }
   };
   textProvider = undefined;
   openedText = undefined;
@@ -157,6 +162,17 @@ function profile(port, password = 'correct-password') {
     profile: { host: '127.0.0.1', port, username: 'tester', protocol: 'ftp' },
     password
   };
+}
+
+function trustFixtureForTransport(transport, cert) {
+  const configure = (client) => {
+    const access = client.access.bind(client);
+    client.access = (options) => access({ ...options, secureOptions: { ca: cert } });
+    return client;
+  };
+  configure(transport.client);
+  const createClient = transport.createClient.bind(transport);
+  transport.createClient = () => configure(createClient());
 }
 
 function assertNoWriteCommands(server) {
@@ -318,6 +334,159 @@ for (const nested of [false, true]) {
   });
 }
 
+test('manual FTP download reconnects after the real control connection drops', async (t) => {
+  const { host, server } = await createWritableFixture(t, { files: { '/resume.txt': Buffer.from('resume') }, directories: [] });
+  const download = host.instance.client.downloadTo.bind(host.instance.client);
+  let dropped = false;
+  host.instance.client.downloadTo = async (...args) => {
+    if (!dropped) {
+      dropped = true;
+      const sockets = [...server.sockets];
+      for (const socket of sockets) socket.destroy();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+    return download(...args);
+  };
+  await host.send({ type: 'copy', source: 'remote', path: '/resume.txt' });
+  assert.deepEqual(host.messages.filter((m) => m.type === 'error'), []);
+  assert.equal(await fs.readFile(path.join(host.panel.workspaceRoot, 'resume.txt'), 'utf8'), 'resume');
+  assert.ok(host.messages.some((m) => m.progress?.recovery));
+  assert.ok(server.commands.filter((item) => item.command === 'USER').length >= 2);
+});
+
+for (const protocol of ['ftp', 'ftps']) {
+  test(`manual ${protocol.toUpperCase()} download recovers from a real mid-transfer disconnect`, async (t) => {
+    let tlsOptions;
+    if (protocol === 'ftps') {
+      const cert = await fs.readFile(path.join(__dirname, 'ftp/loopback-cert.pem'));
+      const key = await fs.readFile(path.join(__dirname, 'ftp/loopback-key.pem'));
+      tlsOptions = { cert, key };
+    }
+    const bytes = Buffer.alloc(65536, 0x5a);
+    const server = new ReadOnlyFtpServer({ writable: true, files: { '/resume.bin': bytes }, directories: [], tlsOptions, interruptDownload: true });
+    const port = await server.listen();
+    t.after(() => server.close());
+    const host = await createHost(t, port);
+    if (tlsOptions) {
+      // Trust this fixture only for the test client, including reconnects.
+      trustFixtureForTransport(host.instance.client, tlsOptions.cert);
+    }
+    const connection = profile(port);
+    connection.profile.protocol = protocol;
+    await host.send(connection);
+    assert.equal(host.instance.connected, true);
+    await host.send({ type: 'copy', source: 'remote', path: '/resume.bin' });
+    assert.deepEqual(host.messages.filter((m) => m.type === 'error'), []);
+    assert.deepEqual(await fs.readFile(path.join(host.panel.workspaceRoot, 'resume.bin')), bytes);
+    assert.ok(host.messages.some((m) => m.progress?.recovery));
+    assert.ok(server.commands.filter((item) => item.command === 'RETR').length >= 2);
+    await assertNoLocalStaging(host.panel.workspaceRoot);
+  });
+}
+
+test('FTPS upload resumes after a mid-transfer control TLS error with a fresh client and restored listing', async (t) => {
+  const cert = await fs.readFile(path.join(__dirname, 'ftp/loopback-cert.pem'));
+  const key = await fs.readFile(path.join(__dirname, 'ftp/loopback-key.pem'));
+  const server = new ReadOnlyFtpServer({ writable: true, directories: ['/uploads'], files: { '/uploads/existing.txt': Buffer.from('keep') }, tlsOptions: { cert, key }, interruptUploadNumber: 2 });
+  const port = await server.listen();
+  t.after(() => server.close());
+  const host = await createHost(t, port);
+  const transport = host.instance.client;
+  trustFixtureForTransport(transport, cert);
+  const connection = profile(port);
+  connection.profile.protocol = 'ftps';
+  await host.send(connection);
+  assert.equal(host.instance.connected, true);
+  await host.send({ type: 'navigate', pane: 'remote', path: '/uploads' });
+  const originalClient = transport.client;
+  const controlErrors = [];
+  originalClient.ftp.socket.on('error', (error) => controlErrors.push({ code: error.code, message: error.message }));
+  const first = Buffer.from('completed first file');
+  const second = Buffer.alloc(1024 * 1024, 0x5a);
+  const firstPath = path.join(host.panel.workspaceRoot, 'first.txt');
+  const treePath = path.join(host.panel.workspaceRoot, 'wp-includes');
+  const secondPath = path.join(treePath, 'css', 'dist', 'nux', 'style-rtl.min.css');
+  await fs.writeFile(firstPath, first);
+  await fs.mkdir(path.dirname(secondPath), { recursive: true });
+  await fs.writeFile(secondPath, second);
+  const transferErrors = [];
+  const upload = transport.uploadFrom.bind(transport);
+  transport.uploadFrom = async (...args) => {
+    try { return await upload(...args); }
+    catch (error) { transferErrors.push({ code: error.code, message: error.message }); throw error; }
+  };
+  let observedAtRetry;
+  server.onUploadStart = (number, _target, cwd) => {
+    if (number === 3) observedAtRetry = { client: transport.client, messages: [...host.messages], first: server.files.get('/uploads/first.txt'), cwd, commands: [...server.commands] };
+  };
+  await host.send({ type: 'copy', source: 'local', paths: [firstPath, treePath] });
+  assert.ok([...controlErrors, ...transferErrors].some(({ code, message }) => /WRONG_VERSION_NUMBER|BAD_RECORD_TYPE|bad record type|wrong version number/i.test(`${code} ${message}`)), `Expected a TLS record error, received ${JSON.stringify({ controlErrors, transferErrors })}`);
+  assert.deepEqual(host.messages.filter((m) => m.type === 'error'), []);
+  assert.ok(host.messages.some((m) => /STOR/.test(m.progress?.recovery?.message ?? '') && /Reconnecting in/.test(m.progress.recovery.message)), 'recovery countdown must identify STOR');
+  assert.ok(server.interruptedUploadBytes > 0 && server.interruptedUploadBytes < second.length);
+  assert.ok(observedAtRetry, 'upload must be retried after interruption');
+  assert.notEqual(observedAtRetry.client, originalClient);
+  const stores = server.commands.filter(item => item.command === 'STOR');
+  assert.equal(stores.length, 3);
+  assert.notEqual(stores[1].argument, stores[2].argument, 'retry must start with a fresh temporary file');
+  assert.equal(server.commands.some(item => ['REST', 'APPE'].includes(item.command)), false);
+  assert.deepEqual(observedAtRetry.first, first);
+  assert.equal(observedAtRetry.cwd, '/uploads/wp-includes/css/dist/nux');
+  const logins = observedAtRetry.commands.map((item, index) => item.command === 'USER' ? index : -1).filter((index) => index >= 0);
+  const afterReconnect = observedAtRetry.commands.slice(logins[1]);
+  assert.ok(afterReconnect.some((item) => item.command === 'MLSD' && item.cwd === '/uploads'), 'reconnect must list the restored pane directory');
+  assert.ok(afterReconnect.some((item) => item.command === 'CWD' && path.posix.resolve(item.cwd, item.argument) === '/uploads/wp-includes/css/dist/nux'), 'reconnect must enter the nested upload parent');
+  assert.ok(observedAtRetry.messages.some((m) => m.type === 'data' && m.connected === true && m.remotePath === '/uploads' && Array.isArray(m.remoteEntries) && m.remoteEntries.some((entry) => entry.name === 'first.txt')));
+  assert.deepEqual(server.files.get('/uploads/first.txt'), first);
+  assert.deepEqual(server.files.get('/uploads/wp-includes/css/dist/nux/style-rtl.min.css'), second);
+  assert.deepEqual(server.files.get('/uploads/existing.txt'), Buffer.from('keep'));
+  assert.equal((await transport.client.pwd()), '/uploads');
+  assertNoRemoteStaging(server);
+});
+
+test('FTPS lost upload completion reply verifies staged bytes without reuploading', async (t) => {
+  const cert = await fs.readFile(path.join(__dirname, 'ftp/loopback-cert.pem'));
+  const key = await fs.readFile(path.join(__dirname, 'ftp/loopback-key.pem'));
+  const server = new ReadOnlyFtpServer({ writable: true, directories: ['/uploads'], files: {}, tlsOptions: { cert, key }, loseUploadReplyNumber: 1 });
+  const port = await server.listen();
+  t.after(() => server.close());
+  const host = await createHost(t, port);
+  trustFixtureForTransport(host.instance.client, cert);
+  const connection = profile(port);
+  connection.profile.protocol = 'ftps';
+  await host.send(connection);
+  await host.send({ type: 'navigate', pane: 'remote', path: '/uploads' });
+  const bytes = Buffer.alloc(65536, 0x6b);
+  const local = path.join(host.panel.workspaceRoot, 'complete.bin');
+  await fs.writeFile(local, bytes);
+  await host.send({ type: 'copy', source: 'local', path: local });
+  assert.deepEqual(host.messages.filter((m) => m.type === 'error'), []);
+  assert.ok(host.messages.some((m) => m.progress?.recovery));
+  assert.equal(server.commands.filter((item) => item.command === 'STOR').length, 1);
+  assert.ok(server.commands.some((item) => item.command === 'RETR' && item.argument.includes('.uploading')));
+  assert.deepEqual(server.files.get('/uploads/complete.bin'), bytes);
+  assertNoRemoteStaging(server);
+});
+
+for (const source of ['local', 'remote']) {
+  test(`Skip identical checks SIZE for missing MLSD sizes when copying from ${source}`, async (t) => {
+    const { host, server } = await createWritableFixture(t, {
+      files: { '/unknown.bin': Buffer.from('contents') }, directories: [], omitListingSize: true
+    });
+    const target = path.join(host.panel.workspaceRoot, 'unknown.bin');
+    await fs.writeFile(target, Buffer.alloc(0));
+    host.setWarningResponse('Skip identical');
+    await host.send({ type: 'copy', source, path: source === 'local' ? target : '/unknown.bin' });
+    assert.deepEqual(host.messages.filter(message => message.type === 'error'), []);
+    assert.ok(server.commands.some(({command, argument}) => command === 'SIZE' && argument === '/unknown.bin'));
+    const expected = source === 'local' ? Buffer.alloc(0) : Buffer.from('contents');
+    assert.deepEqual(await fs.readFile(target), expected);
+    assert.deepEqual(server.files.get('/unknown.bin'), expected);
+    await assertNoLocalStaging(host.panel.workspaceRoot);
+    assertNoRemoteStaging(server);
+  });
+}
+
 test('agent download transfers exact bytes through a real FTP client', async (t) => {
   const content = Buffer.from([0, 1, 2, 254, 255]);
   const { host } = await createWritableFixture(t, { files: { '/agent.bin': content } });
@@ -381,6 +550,7 @@ test('mixed recursive upload preserves nested files, empty folders, zero-byte fi
   assert.equal(server.files.has('/bundle/empty/placeholder'), false);
   const completed = copyProgress(host).filter(Boolean).at(-1);
   assert.equal(completed.total, topBytes.length);
+  assert.ok(copyProgress(host).some(p => p?.copiedItems === 3 && p.totalItems === 5 && p.transferred === 0));
   assert.equal(completed.totalItems, 5);
   assert.equal(completed.copiedItems, 5);
   assert.equal(completed.verifiedItems, 5);
@@ -421,14 +591,14 @@ test('accepted FTP replacement atomically swaps bytes and removes staging and ba
   const { server, host } = await createWritableFixture(t, { files: { '/report.bin': original } });
   const local = path.join(host.panel.workspaceRoot, 'report.bin');
   await fs.writeFile(local, replacement);
-  host.setWarningResponse('Replace');
+  host.setWarningResponse('Replace all');
 
   await host.send({ type: 'copy', source: 'local', paths: [local] });
 
   assert.deepEqual(server.files.get('/report.bin'), replacement);
   assert.equal(host.warningCalls.length, 1);
   assert.equal(host.warningCalls[0][1].modal, true);
-  assert.match(host.warningCalls[0][0], /Replace 1 existing file/);
+  assert.match(host.warningCalls[0][0], /1 existing file/);
   assertNoRemoteStaging(server);
   const completed = copyProgress(host).filter(Boolean).at(-1);
   assert.equal(completed.total, replacement.length);
@@ -459,12 +629,12 @@ test('accepted local replacement atomically downloads exact bytes without leavin
   const { host } = await createWritableFixture(t, { files: { '/report.bin': remote } });
   const local = path.join(host.panel.workspaceRoot, 'report.bin');
   await fs.writeFile(local, Buffer.from('old local bytes'));
-  host.setWarningResponse('Replace');
+  host.setWarningResponse('Replace all');
 
   await host.send({ type: 'copy', source: 'remote', paths: ['/report.bin'] });
 
   assert.deepEqual(await fs.readFile(local), remote);
-  assert.match(host.warningCalls[0][0], /Replace 1 existing file/);
+  assert.match(host.warningCalls[0][0], /1 existing file/);
   await assertNoLocalStaging(host.panel.workspaceRoot);
   const completed = copyProgress(host).filter(Boolean).at(-1);
   assert.equal(completed.total, remote.length);
@@ -495,14 +665,14 @@ test('upload and download size mismatches report copy errors and clean all stagi
   });
   const local = path.join(host.panel.workspaceRoot, 'report.bin');
   await fs.writeFile(local, Buffer.from('new payload'));
-  host.setWarningResponse('Replace');
+  host.setWarningResponse('Replace all');
 
   await host.send({ type: 'copy', source: 'local', paths: [local] });
   assert.deepEqual(server.files.get('/report.bin'), Buffer.from('preserved'));
   assert.ok(host.messages.some((message) => message.type === 'error' && /Upload validation failed/.test(message.error)));
   assertNoRemoteStaging(server);
 
-  host.setWarningResponse('Replace');
+  host.setWarningResponse('Replace all');
   const localTarget = path.join(host.panel.workspaceRoot, 'report.bin');
   await host.send({ type: 'copy', source: 'remote', paths: ['/report.bin'] });
   assert.deepEqual(await fs.readFile(localTarget), Buffer.from('new payload'));

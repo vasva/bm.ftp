@@ -9,7 +9,7 @@ const originalLoad = Module._load;
 const clients = [];
 let contentProvider;
 let workspaceRoot;
-let nextWarning = 'Replace';
+let nextWarning = 'Replace all';
 let warningCalls;
 let localDeleteCalls;
 let deleteFailurePath;
@@ -22,10 +22,12 @@ let secretsStarted;
 let nameAnswer;
 let nameStarted;
 let nativeInputCalls;
+let recoveryAction;
 let clipboardText;
 
 class FakeClient {
   constructor() {
+    const previous = clients.at(-1);
     this.isClosed = true;
     this.accessCount = 0;
     this.activeLists = 0;
@@ -45,6 +47,14 @@ class FakeClient {
     this.listGate = undefined;
     this.downloadFailure = false;
     this.uploadFailure = false;
+    if (previous) {
+      this.entries = previous.entries;
+      this.remoteFiles = previous.remoteFiles;
+      this.operations = previous.operations;
+      for (const method of ['list', 'uploadFrom', 'downloadTo', 'size', 'rename', 'remove']) {
+        if (Object.hasOwn(previous, method)) this[method] = previous[method];
+      }
+    }
     clients.push(this);
   }
 
@@ -236,7 +246,7 @@ async function createPanel(t, initialState = {}) {
   clients.length = 0;
   contentProvider = undefined;
   openDocumentContent = undefined;
-  nextWarning = 'Replace';
+  nextWarning = 'Replace all';
   warningCalls = [];
   localDeleteCalls = [];
   deleteFailurePath = undefined;
@@ -248,6 +258,7 @@ async function createPanel(t, initialState = {}) {
   nameAnswer = undefined;
   nameStarted = undefined;
   nativeInputCalls = 0;
+  recoveryAction = undefined;
   clipboardText = undefined;
   workspaceRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'bm-ftp-host-'));
   t.after(() => fs.rm(workspaceRoot, { recursive: true, force: true }));
@@ -263,6 +274,10 @@ async function createPanel(t, initialState = {}) {
       onDidReceiveMessage(listener) { receive = listener; this.receive = listener; return { dispose() {} }; },
       async postMessage(message) {
         messages.push(message);
+        if (message.type === 'copy-progress' && message.progress?.recovery?.retryLabel && recoveryAction) {
+          const { requestId } = message.progress.recovery;
+          queueMicrotask(() => receive({ type: 'copy-recovery', requestId, action: recoveryAction }));
+        }
         if (message.type === 'show-message') {
           if (message.title === 'Rename' || message.title === 'New folder') {
             nameStarted?.();
@@ -273,7 +288,7 @@ async function createPanel(t, initialState = {}) {
             warningCalls.push([message.message, { modal: true }, message.confirmLabel]);
             warningStarted?.();
           }
-          const respond = (answer) => receive({ type: 'message-dialog-result', requestId: message.requestId, confirmed: answer === message.confirmLabel });
+          const respond = (answer) => receive({ type: 'message-dialog-result', requestId: message.requestId, confirmed: answer === message.confirmLabel || (!!message.skipLabel && answer === message.skipLabel), skipIdentical: !!message.skipLabel && answer === message.skipLabel });
           if (nextWarning && typeof nextWarning.then === 'function') nextWarning.then(respond);
           else queueMicrotask(() => respond(nextWarning));
         }
@@ -308,7 +323,7 @@ async function createPanel(t, initialState = {}) {
   receive({ type: 'ready' });
   await instance.operationQueue.enqueue(async () => undefined);
   return { instance, context, client: clients.at(-1), messages, send, warningCalls, localDeleteCalls, globalState, storedSecrets,
-    setWarning: (answer) => { nextWarning = answer; }, dispose: () => dispose?.() };
+    setWarning: (answer) => { nextWarning = answer; }, setRecoveryAction: (action) => { recoveryAction = action; }, dispose: () => dispose?.() };
 }
 
 test('a failed connection does not save its profile and a successful retry saves it once', async (t) => {
@@ -1445,6 +1460,31 @@ test('copy preparation closes on scan failure', async (t) => {
   assert.equal(host.messages.some((message) => message.type === 'copy-progress' && message.progress), false);
 });
 
+test('cancel-copy interrupts an active upload, cleans staging and leaves completed files alone', async (t) => {
+  const host = await createPanel(t);
+  const paths = ['first.txt', 'second.txt', 'third.txt'].map(name => path.join(workspaceRoot, name));
+  for (const file of paths) await fs.writeFile(file, 'data');
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  const upload = host.client.uploadFrom.bind(host.client);
+  host.instance.client.connect = async () => { host.client.isClosed = false; return '/'; };
+  host.client.uploadFrom = async (local, remote) => {
+    await upload(local, remote);
+    if (local !== paths[1]) return;
+    void host.send({ type: 'cancel-copy', requestId: 'stale' });
+    assert.equal(host.client.closed, false);
+    void host.send({ type: 'cancel-copy', requestId: host.instance.copyProgress.transferId });
+    assert.equal(host.client.closed, true);
+    throw new Error('transfer interrupted');
+  };
+  await host.send({ type: 'copy', source: 'local', paths });
+  assert.equal(host.client.remoteFiles.get('/first.txt'), 'data');
+  assert.equal(host.client.remoteFiles.has('/second.txt'), false);
+  assert.equal(host.client.remoteFiles.has('/third.txt'), false);
+  assert.equal([...host.client.remoteFiles.keys()].some(name => name.endsWith('.uploading')), false);
+  assert.ok(host.messages.some(m => m.transfer === 'Copy cancelled. 1 completed, 2 remaining.'));
+  assert.equal(host.messages.some(m => m.type === 'error'), false);
+});
+
 test('local-to-FTP copy reports transfer and validation progress before completing', async (t) => {
   const host = await createPanel(t);
   const source = path.join(workspaceRoot, 'report.txt');
@@ -1480,6 +1520,284 @@ test('FTP-to-local copy reports progress and validates downloaded size before re
   assert.equal(progress.at(-1), null);
 });
 
+for (const source of ['local', 'remote']) {
+  test(`manual ${source} copy skips identical conflicts and replaces different content`, async (t) => {
+    const host = await createPanel(t);
+    await fs.writeFile(path.join(workspaceRoot, 'same.txt'), 'same');
+    await fs.writeFile(path.join(workspaceRoot, 'different.txt'), 'local');
+    host.client.entries.set('/', [
+      { name: 'same.txt', size: 4, isFile: true, isDirectory: false },
+      { name: 'different.txt', size: 6, isFile: true, isDirectory: false }
+    ]);
+    host.client.remoteFiles.set('/same.txt', 'same');
+    host.client.remoteFiles.set('/different.txt', 'remote');
+    await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+    host.setWarning('Skip identical');
+    const stagedDownloads = [];
+    const download = host.client.downloadTo.bind(host.client);
+    host.client.downloadTo = async (target, remote) => { if (typeof target === 'string') stagedDownloads.push(remote); return download(target, remote); };
+    const selected = source === 'local' ? ['same.txt', 'different.txt'].map((name) => path.join(workspaceRoot, name)) : ['/same.txt', '/different.txt'];
+    await host.send({ type: 'copy', source, paths: selected });
+    assert.ok(host.messages.some((m) => m.type === 'show-message' && m.skipLabel === 'Skip identical'));
+    const progress = host.messages.filter(m => m.type === 'copy-progress' && m.progress).map(m => m.progress);
+    assert.equal(progress[0].totalItems, 2);
+    assert.equal(progress[0].copiedItems, 1);
+    assert.equal(progress.at(-1).copiedItems, 2);
+    assert.equal(host.messages.some((m) => m.type === 'error' && m.operation === 'copy'), false);
+    if (source === 'local') {
+      assert.equal(host.client.remoteFiles.get('/same.txt'), 'same');
+      assert.equal(host.client.remoteFiles.get('/different.txt'), 'local');
+      assert.equal(host.client.operations.filter((op) => op.startsWith('upload:')).length, 1);
+    } else {
+      assert.equal(await fs.readFile(path.join(workspaceRoot, 'same.txt'), 'utf8'), 'same');
+      assert.equal(await fs.readFile(path.join(workspaceRoot, 'different.txt'), 'utf8'), 'remote');
+      assert.deepEqual(stagedDownloads, ['/different.txt']);
+    }
+  });
+
+  test(`manual ${source} copy completes when all conflicts are identical`, async (t) => {
+    const host = await createPanel(t);
+    await fs.writeFile(path.join(workspaceRoot, 'same.txt'), 'same');
+    host.client.entries.set('/', [{ name: 'same.txt', size: 4, isFile: true, isDirectory: false }]);
+    host.client.remoteFiles.set('/same.txt', 'same');
+    await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+    host.setWarning('Skip identical');
+    let stagedDownloads = 0;
+    const download = host.client.downloadTo.bind(host.client);
+    host.client.downloadTo = async (target, remote) => { if (typeof target === 'string') stagedDownloads++; return download(target, remote); };
+    await host.send({ type: 'copy', source, path: source === 'local' ? path.join(workspaceRoot, 'same.txt') : '/same.txt' });
+    assert.equal(host.client.operations.filter((op) => op.startsWith('upload:')).length, 0);
+    assert.equal(stagedDownloads, 0);
+    assert.equal(host.messages.some((m) => m.type === 'error' && m.operation === 'copy'), false);
+    assert.ok(host.messages.some((m) => typeof m.transfer === 'string' && /skip/i.test(m.transfer)));
+  });
+
+  test(`manual ${source} skip uses name and size even when bytes differ`, async (t) => {
+    const host = await createPanel(t);
+    const local = path.join(workspaceRoot, 'same-size.txt');
+    await fs.writeFile(local, 'local!');
+    host.client.entries.set('/', [{ name: 'same-size.txt', size: 6, isFile: true, isDirectory: false }]);
+    host.client.remoteFiles.set('/same-size.txt', 'remote');
+    await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+    host.setWarning('Skip identical');
+    await host.send({ type: 'copy', source, path: source === 'local' ? local : '/same-size.txt' });
+    assert.equal(await fs.readFile(local, 'utf8'), 'local!');
+    assert.equal(host.client.remoteFiles.get('/same-size.txt'), 'remote');
+    assert.ok(host.messages.some((m) => /Skipped 1 identical file/.test(m.transfer ?? '')));
+  });
+}
+
+test('manual copy queries remote file size when listing omits it', async (t) => {
+  const host = await createPanel(t);
+  const local = path.join(workspaceRoot, 'report.txt');
+  await fs.writeFile(local, 'local');
+  host.client.entries.set('/', [{ name: 'report.txt', isFile: true, isDirectory: false }]);
+  host.client.remoteFiles.set('/report.txt', 'remote');
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  const size = host.client.size.bind(host.client);
+  const sizeRequests = [];
+  host.client.size = async (target) => { sizeRequests.push(target); return size(target); };
+  host.setWarning('Skip identical');
+  await host.send({ type: 'copy', source: 'remote', path: '/report.txt' });
+  assert.ok(sizeRequests.includes('/report.txt'));
+  assert.equal(await fs.readFile(local, 'utf8'), 'remote');
+  assert.ok(host.messages.some((m) => /Skipped 0 identical files/.test(m.transfer ?? '')));
+  assert.equal(host.messages.some((m) => m.type === 'error' && m.operation === 'copy'), false);
+});
+
+for (const action of ['retry', 'cancel']) {
+  test(`manual download ${action}s after a disconnected transfer`, async (t) => {
+    const host = await createPanel(t);
+    host.client.entries.set('/', [{ name: 'remote.txt', size: 6, isFile: true, isDirectory: false }]);
+    host.client.remoteFiles.set('/remote.txt', 'remote');
+    const profile = { host: 'ftp.example', username: 'u', protocol: 'ftps' };
+    await host.send({ type: 'connect', profile, password: 'stored-secret' });
+    host.setRecoveryAction(action);
+    let attempts = 0;
+    const download = host.client.downloadTo.bind(host.client);
+    host.client.downloadTo = async (target, remote) => {
+      if (typeof target === 'string' && ++attempts === 1) {
+        host.client.isClosed = true;
+        const error = new Error('simulated socket reset'); error.code = 'ECONNRESET'; throw error;
+      }
+      return download(target, remote);
+    };
+    const reconnects = [];
+    host.instance.client.connect = async (currentProfile, password) => {
+      reconnects.push({ currentProfile, password }); host.client.isClosed = false; return '/';
+    };
+    await host.send({ type: 'copy', source: 'remote', path: '/remote.txt' });
+    assert.ok(host.messages.some((m) => m.type === 'copy-progress' && m.progress?.recovery?.retryLabel));
+    if (action === 'retry') {
+      assert.equal(await fs.readFile(path.join(workspaceRoot, 'remote.txt'), 'utf8'), 'remote');
+      assert.equal(attempts, 2);
+      assert.equal(reconnects.length, 1);
+      assert.equal(reconnects[0].currentProfile.host, profile.host);
+      assert.equal(reconnects[0].password, 'stored-secret');
+    } else {
+      await assert.rejects(fs.access(path.join(workspaceRoot, 'remote.txt')), { code: 'ENOENT' });
+      assert.equal(attempts, 1);
+    }
+    assert.equal(host.messages.filter((m) => m.type === 'copy-progress').at(-1).progress, null);
+  });
+}
+
+test('manual upload recovers from a TLS control socket failure without repeating completed files', async (t) => {
+  const host = await createPanel(t);
+  const a = path.join(workspaceRoot, 'a.txt');
+  const b = path.join(workspaceRoot, 'b.txt');
+  await fs.writeFile(a, 'first');
+  await fs.writeFile(b, 'second');
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u', protocol: 'ftps' }, password: 'stored-secret' });
+  host.setRecoveryAction('retry');
+  const upload = host.client.uploadFrom.bind(host.client);
+  const attempts = [];
+  host.client.uploadFrom = async (local, remote) => {
+    attempts.push(path.basename(local));
+    if (local === b && attempts.filter((name) => name === 'b.txt').length === 1) {
+      host.client.isClosed = true;
+      const error = new Error('wrong version number'); error.code = 'ERR_SSL_WRONG_VERSION_NUMBER'; throw error;
+    }
+    return upload(local, remote);
+  };
+  let reconnects = 0;
+  host.instance.client.connect = async (_profile, password) => {
+    assert.equal(password, 'stored-secret'); reconnects++; host.client.isClosed = false; return '/';
+  };
+  await host.send({ type: 'copy', source: 'local', paths: [a, b] });
+  assert.equal(host.client.remoteFiles.get('/a.txt'), 'first');
+  assert.equal(host.client.remoteFiles.get('/b.txt'), 'second');
+  assert.deepEqual(attempts, ['a.txt', 'b.txt', 'b.txt']);
+  assert.equal(reconnects, 1);
+  assert.equal(host.messages.some((m) => m.type === 'error' && m.operation === 'copy'), false);
+});
+
+test('manual download offers retry after reconnect attempts are exhausted', async (t) => {
+  const host = await createPanel(t);
+  host.client.entries.set('/', [{ name: 'remote.txt', size: 6, isFile: true, isDirectory: false }]);
+  host.client.remoteFiles.set('/remote.txt', 'remote');
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'stored-secret' });
+  host.setRecoveryAction('retry');
+  const download = host.client.downloadTo.bind(host.client);
+  let first = true;
+  host.client.downloadTo = async (target, remote) => {
+    if (first && typeof target === 'string') { first = false; const error = new Error('reset'); error.code = 'ECONNRESET'; throw error; }
+    return download(target, remote);
+  };
+  let attempts = 0;
+  host.instance.client.connect = async () => {
+    if (++attempts <= 5) { const error = new Error('offline'); error.code = 'ECONNREFUSED'; throw error; }
+    host.client.isClosed = false; return '/';
+  };
+  await host.send({ type: 'copy', source: 'remote', path: '/remote.txt' });
+  assert.ok(host.messages.some((m) => m.progress?.recovery?.retryLabel === 'Retry' && /5 attempts/.test(m.progress.recovery.message)));
+  assert.equal(attempts, 6);
+  assert.equal(await fs.readFile(path.join(workspaceRoot, 'remote.txt'), 'utf8'), 'remote');
+});
+
+for (const stage of ['Sign-in failed', 'Folder refresh failed', 'Transfer interrupted']) {
+  test(`copy recovery reports ${stage} after exhaustion and restores the original folder before resuming`, async (t) => {
+    const host = await createPanel(t);
+    const folder = '/original';
+    host.client.entries.set('/', [{ name: 'original', size: 0, isFile: false, isDirectory: true }]);
+    host.client.entries.set(folder, [{ name: 'remote.txt', size: 6, isFile: true, isDirectory: false }]);
+    host.client.remoteFiles.set('/original/remote.txt', 'remote');
+    await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'stored-secret' });
+    host.instance.remotePath = folder;
+    host.setRecoveryAction('retry');
+    const list = host.instance.client.list.bind(host.instance.client);
+    const download = host.client.downloadTo.bind(host.client);
+    let interrupted = false, connectAttempts = 0, folderFailures = 0, transferFailures = 0, folderRestored = false;
+    host.instance.client.connect = async (_profile, password) => {
+      assert.equal(password, 'stored-secret');
+      connectAttempts++;
+      if (stage === 'Sign-in failed' && connectAttempts <= 5) {
+        const error = new Error('simulated sign-in failure'); error.code = 'ECONNREFUSED'; throw error;
+      }
+      host.client.isClosed = false;
+      return '/';
+    };
+    host.instance.client.list = async (directory) => {
+      if (interrupted && directory === folder) {
+        if (stage === 'Folder refresh failed' && folderFailures++ < 5) {
+          assert.equal(host.instance.connected, false);
+          const error = new Error('simulated folder failure'); error.code = 'ECONNRESET'; throw error;
+        }
+        folderRestored = true;
+      }
+      return list(directory);
+    };
+    host.client.downloadTo = async (target, remote) => {
+      if (!interrupted || (stage === 'Transfer interrupted' && transferFailures < 6)) {
+        interrupted = true;
+        transferFailures++;
+        folderRestored = false;
+        const error = new Error('simulated transfer interruption'); error.code = 'ECONNRESET'; throw error;
+      }
+      assert.equal(folderRestored, true);
+      assert.equal(host.instance.connected, true);
+      assert.ok(host.messages.some((m) => m.type === 'data' && m.connected === true && m.remotePath === folder));
+      return download(target, remote);
+    };
+    await host.send({ type: 'copy', source: 'remote', path: '/original/remote.txt' });
+    const exhausted = host.messages.find((m) => m.progress?.recovery?.retryLabel === 'Retry' && m.progress.recovery.message.includes(stage));
+    assert.ok(exhausted, `missing exhausted recovery message for ${stage}`);
+    assert.ok(host.messages.some((m) => m.progress?.recovery?.retryLabel === 'Retry'));
+    assert.equal(await fs.readFile(path.join(workspaceRoot, 'remote.txt'), 'utf8'), 'remote');
+    assert.equal(host.messages.some((m) => m.type === 'error' && m.operation === 'copy'), false);
+  });
+}
+
+test('copy recovery reconnects after its actual initial countdown', async () => {
+  const { CopyRecovery } = require('../out/copyRecovery.js');
+  const statuses = [];
+  let reconnects = 0;
+  let attempts = 0;
+  const recovery = new CopyRecovery(() => {}, async () => { reconnects++; }, (status) => { if (status) statuses.push(status); });
+  const started = Date.now();
+  const result = await recovery.run(async () => {
+    if (++attempts === 1) { const error = new Error('reset'); error.code = 'ECONNRESET'; throw error; }
+    return 'done';
+  });
+  assert.equal(result, 'done');
+  assert.equal(reconnects, 1);
+  assert.ok(Date.now() - started >= 1800);
+  assert.ok(statuses.some((status) => /Reconnecting in 2 s/.test(status.message)));
+  assert.ok(statuses.some((status) => /Reconnecting in 1 s/.test(status.message)));
+});
+
+test('manual download does not retry a non-connection error', async (t) => {
+  const host = await createPanel(t);
+  host.client.entries.set('/', [{ name: 'remote.txt', size: 6, isFile: true, isDirectory: false }]);
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  let attempts = 0;
+  host.client.downloadTo = async () => { attempts++; const error = new Error('permission denied'); error.code = 'EACCES'; throw error; };
+  await host.send({ type: 'copy', source: 'remote', path: '/remote.txt' });
+  assert.equal(attempts, 1);
+  assert.ok(host.messages.some((m) => m.type === 'error' && m.operation === 'copy' && /permission denied/.test(m.error)));
+  assert.equal(host.messages.some((m) => m.progress?.recovery), false);
+});
+
+test('manual upload recognizes a committed rename when its reply is lost', async (t) => {
+  const host = await createPanel(t);
+  const local = path.join(workspaceRoot, 'a.txt');
+  await fs.writeFile(local, 'first');
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  host.setRecoveryAction('retry');
+  const rename = host.client.rename.bind(host.client);
+  let calls = 0;
+  host.client.rename = async (from, to) => {
+    calls++;
+    await rename(from, to);
+    const error = new Error('reply lost'); error.code = 'ECONNRESET'; throw error;
+  };
+  host.instance.client.connect = async () => { host.client.isClosed = false; return '/'; };
+  await host.send({ type: 'copy', source: 'local', path: local });
+  assert.equal(calls, 1);
+  assert.equal(host.client.remoteFiles.get('/a.txt'), 'first');
+  assert.equal(host.messages.some((m) => m.type === 'error' && m.operation === 'copy'), false);
+});
+
 test('upload size validation failure preserves the existing remote file', async (t) => {
   const host = await createPanel(t);
   const source = path.join(workspaceRoot, 'report.txt');
@@ -1487,7 +1805,7 @@ test('upload size validation failure preserves the existing remote file', async 
   host.client.entries.set('/', [{ name: 'report.txt', size: 3, isFile: true, isDirectory: false }]);
   host.client.remoteFiles.set('/report.txt', 'old');
   host.client.sizeAdjustment = 1;
-  nextWarning = 'Replace';
+  nextWarning = 'Replace all';
   await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
 
   await host.send({ type: 'copy', source: 'local', path: source });
@@ -1503,7 +1821,7 @@ test('download size validation failure preserves the existing local file', async
   await fs.writeFile(target, 'local original');
   host.client.entries.set('/', [{ name: 'remote.txt', size: 15, isFile: true, isDirectory: false }]);
   host.client.remoteFiles.set('/remote.txt', 'short');
-  nextWarning = 'Replace';
+  nextWarning = 'Replace all';
   await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
 
   await host.send({ type: 'copy', source: 'remote', path: '/remote.txt' });
@@ -1526,7 +1844,7 @@ test('multi-selection uploads files and nested folders recursively and merges de
   ]);
   host.client.entries.set('/bundle/nested', []);
   host.client.remoteFiles.set('/bundle/one.txt', 'old');
-  nextWarning = 'Replace';
+  nextWarning = 'Replace all';
   await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
 
   await host.send({ type: 'copy', source: 'local', paths: [path.join(workspaceRoot, 'root.txt'), path.join(workspaceRoot, 'bundle')] });
@@ -1535,7 +1853,7 @@ test('multi-selection uploads files and nested folders recursively and merges de
   assert.equal(host.client.remoteFiles.get('/bundle/one.txt'), 'first');
   assert.equal(host.client.remoteFiles.get('/bundle/nested/two.txt'), 'second');
   assert.equal(host.client.remoteFiles.get('/bundle/one.txt'), 'first');
-  assert.match(host.warningCalls[0][0], /Replace 1 existing file/);
+  assert.match(host.warningCalls[0][0], /1 existing file/);
   const progress = host.messages.filter((message) => message.type === 'copy-progress').map((message) => message.progress).filter(Boolean).at(-1);
   assert.equal(progress.totalItems, 5);
   assert.equal(progress.copiedItems, 5);
@@ -1561,7 +1879,7 @@ test('multi-selection downloads remote folders recursively and asks once before 
   host.client.remoteFiles.set('/top.txt', 'top');
   host.client.remoteFiles.set('/bundle/nested/one.txt', 'first');
   host.client.remoteFiles.set('/bundle/nested/two.txt', 'second');
-  nextWarning = 'Replace';
+  nextWarning = 'Replace all';
   await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
 
   await host.send({ type: 'copy', source: 'remote', paths: ['/bundle', '/top.txt'] });
@@ -1569,7 +1887,7 @@ test('multi-selection downloads remote folders recursively and asks once before 
   assert.equal(await fs.readFile(path.join(workspaceRoot, 'bundle', 'nested', 'one.txt'), 'utf8'), 'first');
   assert.equal(await fs.readFile(path.join(workspaceRoot, 'bundle', 'nested', 'two.txt'), 'utf8'), 'second');
   assert.equal(await fs.readFile(path.join(workspaceRoot, 'top.txt'), 'utf8'), 'top');
-  assert.match(host.warningCalls[0][0], /Replace 1 existing file/);
+  assert.match(host.warningCalls[0][0], /1 existing file/);
   const progress = host.messages.filter((message) => message.type === 'copy-progress').map((message) => message.progress).filter(Boolean).at(-1);
   assert.equal(progress.totalItems, 5);
   assert.equal(progress.copiedItems, 5);
@@ -1957,7 +2275,7 @@ test('manual download keeps the approved folder even when MCP tries to navigate'
     }
     await download(target, source);
   };
-  host.setWarning('Replace');
+  host.setWarning('Replace all');
   await host.instance.copy('remote', ['/a.txt', '/b.txt']);
   assert.equal(await fs.readFile(path.join(root, 'b.txt'), 'utf8'), 'two');
   assert.equal(await fs.readFile(path.join(other, 'b.txt'), 'utf8'), 'unrelated');
@@ -1973,15 +2291,239 @@ test('manual replacement preserves local edits made during download and removes 
     await fs.writeFile(staging, 'new');
     await fs.writeFile(target, 'edited locally');
   };
-  host.setWarning('Replace');
+  host.setWarning('Replace all');
   await assert.rejects(host.instance.copy('remote', ['/report.txt']), /Destination changed/);
   assert.equal(await fs.readFile(target, 'utf8'), 'edited locally');
   assert.deepEqual(await fs.readdir(workspaceRoot), ['report.txt']);
 });
 
+async function setupRemoteReplacement(t) {
+  const host = await createPanel(t);
+  const source = path.join(workspaceRoot, 'report.txt');
+  await fs.writeFile(source, 'new!');
+  host.client.entries.set('/', [{ name: 'report.txt', size: 4, isFile: true, isDirectory: false }]);
+  host.client.remoteFiles.set('/report.txt', 'old!');
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'stored-secret' });
+  host.setWarning('Replace all');
+  const upload = host.client.uploadFrom.bind(host.client);
+  host.client.uploadFrom = async (local, remote) => {
+    await upload(local, remote);
+    host.client.entries.set('/', [...host.client.entries.get('/').filter((entry) => entry.name !== path.posix.basename(remote)),
+      { name: path.posix.basename(remote), size: Buffer.byteLength(host.client.remoteFiles.get(remote)), isFile: true, isDirectory: false }]);
+  };
+  return { host, source };
+}
+
+for (const stagedContent of ['new!', 'evil']) {
+  test(`lost STOR response ${stagedContent === 'new!' ? 'reuses verified completed upload' : 'does not promote different bytes of the same size'}`, async (t) => {
+    const { host, source } = await setupRemoteReplacement(t);
+    host.setRecoveryAction('retry');
+    const upload = host.client.uploadFrom.bind(host.client);
+    const download = host.client.downloadTo.bind(host.client);
+    let uploads = 0;
+    const verifiedPaths = [];
+    host.client.uploadFrom = async (local, remote) => {
+      uploads++;
+      await upload(local, remote);
+      if (uploads === 1) {
+        host.client.remoteFiles.set(remote, stagedContent);
+        host.instance.client.lastCommand = 'STOR';
+        host.client.isClosed = true;
+        const error = new Error('STOR response lost'); error.code = 'ECONNRESET'; throw error;
+      }
+    };
+    host.client.downloadTo = async (destination, remote) => {
+      if (remote.endsWith('.uploading')) verifiedPaths.push(remote);
+      return download(destination, remote);
+    };
+    host.instance.client.connect = async () => { host.client.isClosed = false; return '/'; };
+    await host.send({ type: 'copy', source: 'local', path: source });
+    assert.ok(host.messages.some((m) => /STOR/.test(m.progress?.recovery?.message ?? '')));
+    assert.ok(verifiedPaths.length > 0, 'staged bytes must be read back');
+    if (stagedContent === 'new!') {
+      assert.equal(uploads, 1, 'a completed STOR must not be repeated');
+      assert.equal(host.client.remoteFiles.get('/report.txt'), 'new!');
+      assert.equal(host.messages.some((m) => m.type === 'error' && m.operation === 'copy'), false);
+    } else {
+      assert.equal(uploads, 2);
+      assert.equal(host.client.remoteFiles.get('/report.txt'), 'new!');
+      assert.equal(host.messages.some((m) => m.type === 'error'), false);
+    }
+  });
+}
+
+test('successful upload warns with the abandoned staging path when its removal is denied', async (t) => {
+  const { host, source } = await setupRemoteReplacement(t);
+  host.setRecoveryAction('retry');
+  const upload = host.client.uploadFrom.bind(host.client);
+  const remove = host.client.remove.bind(host.client);
+  let abandoned;
+  host.client.uploadFrom = async (local, remote) => {
+    if (!abandoned) {
+      abandoned = remote;
+      host.client.remoteFiles.set(remote, 'x');
+      host.client.entries.set('/', [...host.client.entries.get('/'), { name: path.posix.basename(remote), size: 1, isFile: true, isDirectory: false }]);
+      host.client.isClosed = true;
+      const error = new Error('transfer interrupted'); error.code = 'ECONNRESET'; throw error;
+    }
+    return upload(local, remote);
+  };
+  host.client.remove = async (remote) => {
+    if (remote === abandoned) throw new Error('permission denied');
+    return remove(remote);
+  };
+  host.instance.client.connect = async () => { host.client.isClosed = false; return '/'; };
+  await host.send({ type: 'copy', source: 'local', path: source });
+  assert.ok(abandoned?.endsWith('.uploading'));
+  assert.equal(host.client.remoteFiles.get('/report.txt'), 'new!');
+  assert.equal(host.client.remoteFiles.get(abandoned), 'x');
+  assert.ok(host.messages.some((m) => (m.type === 'show-message' || m.type === 'error' || m.transfer) &&
+    [m.message, m.error, m.transfer].some((text) => typeof text === 'string' && text.includes(abandoned))));
+});
+
+for (const failingStep of ['publish', 'backup']) {
+  test(`cancelling after a lost ${failingStep} rename response restores the original remote file`, async (t) => {
+    const { host, source } = await setupRemoteReplacement(t);
+    host.setRecoveryAction('cancel');
+    const rename = host.client.rename.bind(host.client);
+    let injected = false;
+    host.client.rename = async (from, to) => {
+      const step = to.endsWith('.backup') ? 'backup' : from.endsWith('.uploading') ? 'publish' : 'restore';
+      if (step === failingStep && !injected) {
+        injected = true;
+        if (step === 'backup') await rename(from, to);
+        host.client.isClosed = true;
+        const error = new Error('connection reset'); error.code = 'ECONNRESET'; throw error;
+      }
+      return rename(from, to);
+    };
+    let reconnects = 0;
+    host.instance.client.connect = async (_profile, password) => {
+      assert.equal(password, 'stored-secret'); reconnects++; host.client.isClosed = false; return '/';
+    };
+    await host.send({ type: 'copy', source: 'local', path: source });
+    assert.equal(injected, true);
+    assert.equal(reconnects, 1);
+    assert.equal(host.client.remoteFiles.get('/report.txt'), 'old!');
+    assert.equal([...host.client.remoteFiles.keys()].some((name) => name.endsWith('.backup')), false);
+    assert.ok(host.messages.some((m) => /cancel/i.test(m.transfer ?? '')));
+  });
+}
+
+test('a disconnect during backup invalidates the staged upload even if its size is unchanged', async (t) => {
+  const { host, source } = await setupRemoteReplacement(t);
+  host.setRecoveryAction('retry');
+  const rename = host.client.rename.bind(host.client);
+  host.client.rename = async (from, to) => {
+    await rename(from, to);
+    if (to.endsWith('.backup')) {
+      const staging = [...host.client.remoteFiles.keys()].find(name => name.endsWith('.uploading'));
+      host.client.remoteFiles.set(staging, 'edit');
+      throw Object.assign(new Error('lost backup reply'), { code: 'ECONNRESET' });
+    }
+  };
+  await host.send({ type: 'copy', source: 'local', path: source });
+  assert.equal(host.client.remoteFiles.get('/report.txt'), 'old!');
+  assert.ok(host.messages.some(message => message.operation === 'copy' && /content differs/.test(message.error)));
+});
+
+for (const publishedContent of ['new!', 'evil']) {
+  test(`lost publish reply ${publishedContent === 'new!' ? 'accepts matching bytes' : 'retains backup for different bytes of the same size'}`, async (t) => {
+    const { host, source } = await setupRemoteReplacement(t);
+    host.setRecoveryAction('retry');
+    const rename = host.client.rename.bind(host.client);
+    let published = false;
+    host.client.rename = async (from, to) => {
+      await rename(from, to);
+      if (from.endsWith('.uploading') && !published) {
+        published = true;
+        host.client.remoteFiles.set(to, publishedContent);
+        host.client.isClosed = true;
+        const error = new Error('reply lost'); error.code = 'ECONNRESET'; throw error;
+      }
+    };
+    host.instance.client.connect = async () => { host.client.isClosed = false; return '/'; };
+    await host.send({ type: 'copy', source: 'local', path: source });
+    assert.equal(host.client.remoteFiles.get('/report.txt'), publishedContent);
+    const backups = [...host.client.remoteFiles.entries()].filter(([name]) => name.endsWith('.backup'));
+    if (publishedContent === 'new!') {
+      assert.deepEqual(backups, []);
+      assert.equal(host.messages.some((m) => m.type === 'error' && m.operation === 'copy'), false);
+    } else {
+      assert.equal(backups.length, 1);
+      assert.equal(backups[0][1], 'old!');
+      assert.ok(host.messages.some((m) => m.type === 'error' && m.operation === 'copy' && /backup|preserv|review/i.test(m.error)));
+    }
+  });
+}
+
+test('cancel reports the preserved backup when rollback reconnect fails', async (t) => {
+  const { host, source } = await setupRemoteReplacement(t);
+  host.setRecoveryAction('cancel');
+  const rename = host.client.rename.bind(host.client);
+  host.client.rename = async (from, to) => {
+    if (from.endsWith('.uploading')) {
+      host.client.isClosed = true;
+      const error = new Error('connection reset'); error.code = 'ECONNRESET'; throw error;
+    }
+    return rename(from, to);
+  };
+  let reconnects = 0;
+  host.instance.client.connect = async () => { reconnects++; throw new Error('server offline'); };
+  await host.send({ type: 'copy', source: 'local', path: source });
+  const backups = [...host.client.remoteFiles.entries()].filter(([name]) => name.endsWith('.backup'));
+  assert.equal(reconnects, 1);
+  assert.equal(backups.length, 1);
+  assert.equal(backups[0][1], 'old!');
+  assert.ok(host.messages.some((m) => m.type === 'error' && m.operation === 'copy' && m.error.includes(backups[0][0])));
+  assert.ok(!host.client.operations.includes(`remove:${backups[0][0]}`));
+});
+
+test('download safely creates a destination removed during confirmation', async (t) => {
+  const host = await createPanel(t);
+  const target = path.join(workspaceRoot, 'report.txt');
+  await fs.writeFile(target, 'old');
+  host.client.entries.set('/', [{ name: 'report.txt', size: 3, isFile: true, isDirectory: false }]);
+  host.client.remoteFiles.set('/report.txt', 'new');
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  let release, started;
+  const prompted = new Promise((resolve) => { started = resolve; });
+  warningStarted = started;
+  host.setWarning(new Promise((resolve) => { release = resolve; }));
+  const pending = host.send({ type: 'copy', source: 'remote', path: '/report.txt' });
+  await prompted;
+  await fs.unlink(target);
+  release('Replace all');
+  await pending;
+  assert.equal(await fs.readFile(target, 'utf8'), 'new');
+  assert.equal(host.messages.some((m) => m.type === 'error' && m.operation === 'copy'), false);
+});
+
+test('download does not replace a destination that reappears after recheck', async (t) => {
+  const host = await createPanel(t);
+  const target = path.join(workspaceRoot, 'report.txt');
+  await fs.writeFile(target, 'old');
+  host.client.entries.set('/', [{ name: 'report.txt', size: 3, isFile: true, isDirectory: false }]);
+  host.client.remoteFiles.set('/report.txt', 'new');
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  let release, started;
+  const prompted = new Promise((resolve) => { started = resolve; });
+  warningStarted = started;
+  host.setWarning(new Promise((resolve) => { release = resolve; }));
+  const download = host.client.downloadTo.bind(host.client);
+  host.client.downloadTo = async (staging, remote) => { await fs.writeFile(target, 'unrelated'); return download(staging, remote); };
+  const pending = host.send({ type: 'copy', source: 'remote', path: '/report.txt' });
+  await prompted;
+  await fs.unlink(target);
+  release('Replace all');
+  await pending;
+  assert.equal(await fs.readFile(target, 'utf8'), 'unrelated');
+  assert.ok(host.messages.some((m) => m.type === 'error' && m.operation === 'copy'));
+});
+
 test('nested destinations are valid under a filesystem root and cannot escape a subfolder', async (t) => {
   const host = await createPanel(t);
   const items = [{ relativePath: 'bmftp-test-' + path.basename(workspaceRoot) + '/child.txt', kind: 'file' }];
-  assert.deepEqual(await host.instance.checkCopyDestinations('remote', items, path.parse(workspaceRoot).root, new Map()), []);
+  assert.deepEqual(await host.instance.checkCopyDestinations('remote', items, path.parse(workspaceRoot).root, new Map()), new Map());
   await assert.rejects(host.instance.checkCopyDestinations('remote', [{ relativePath: '../outside', kind: 'file' }], workspaceRoot, new Map()), /escape/);
 });

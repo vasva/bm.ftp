@@ -5,18 +5,37 @@ import { isSafeRemoteName } from './mcpPolicy';
 import type { ProgressType, RemoteEntry, RemoteTransport } from './remoteTransport';
 
 export class FtpTransport implements RemoteTransport {
-  readonly client = new Client(30_000);
+  lastCommand?: string;
+  private client = this.createClient();
+
+  private createClient(): Client {
+    const client = new Client(30_000);
+    this.lastCommand = undefined;
+    // Keep only the command name for the recovery dialog, never arguments or server replies.
+    if (client.ftp) client.ftp.log = message => {
+      const match = /^> (CWD|MLSD|LIST|PASV|EPSV|STOR|RETR|SIZE|RNFR|RNTO|MKD|DELE)(?: |$)/.exec(message);
+      if (match) this.lastCommand = match[1];
+    };
+    return client;
+  }
+
   private currentProtocol: 'ftp' | 'ftps';
 
   constructor(protocol: 'ftp' | 'ftps') { this.currentProtocol = protocol; }
   get protocol(): 'ftp' | 'ftps' { return this.currentProtocol; }
   get closed(): boolean { return this.client.closed; }
   close(): void { this.client.close(); }
-  async connect(profile: ConnectionProfile, password: string): Promise<string> {
+  async connect(profile: ConnectionProfile, password: string, freshSession = false): Promise<string> {
+    if (freshSession) {
+      // Isolate late events from failed control and data sockets from the new session.
+      this.client.close();
+      this.client = this.createClient();
+    }
     this.currentProtocol = profile.protocol === 'ftp' ? 'ftp' : 'ftps';
     await this.client.access({ host: profile.host, port: profile.port, user: profile.username, password, secure: profile.protocol === 'ftps' });
     return '/';
   }
+  async changeDirectory(directory: string): Promise<void> { await this.client.cd(directory); }
   async list(directory: string): Promise<RemoteEntry[]> {
     return (await this.client.list(directory)).map(({ name, size, isFile, isDirectory, isSymbolicLink, modifiedAt }) => ({ name, size, isFile, isDirectory, isSymbolicLink, modifiedAt }));
   }

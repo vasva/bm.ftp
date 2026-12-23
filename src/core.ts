@@ -141,47 +141,50 @@ export async function downloadAtomically(target: string, download: (stagingPath:
 }
 
 export async function replaceRemoteFile(
-  upload: (stagingPath: string) => Promise<unknown>,
+  upload: (stagingPath: string, restart: () => string) => Promise<unknown>,
   target: string,
   targetExists: boolean,
-  rename: (from: string, to: string) => Promise<unknown>,
+  rename: (from: string, to: string, step: 'backup' | 'publish' | 'restore') => Promise<unknown>,
   remove: (remotePath: string) => Promise<unknown>
 ): Promise<void> {
   const token = randomBytes(12).toString('hex');
   const directory = posix.dirname(target);
-  const staging = posix.join(directory, `.bmftp-${token}.uploading`);
+  let staging = posix.join(directory, `.bmftp-${token}.uploading`);
+  const abandoned: string[] = [];
+  let published = false;
+  const restart = (): string => {
+    abandoned.push(staging);
+    staging = posix.join(directory, `.bmftp-${randomBytes(12).toString('hex')}.uploading`);
+    return staging;
+  };
   const backup = posix.join(directory, `.bmftp-${token}.backup`);
-  let originalMoved = false;
   try {
-    await upload(staging);
-    if (targetExists) {
-      await rename(target, backup);
-      originalMoved = true;
-    }
+    await upload(staging, restart);
     try {
-      await rename(staging, target);
+      // Even the first rename can succeed on the server while its reply is lost.
+      if (targetExists) await rename(target, backup, 'backup');
+      await rename(staging, target, 'publish');
+      published = true;
     } catch (error) {
-      if (originalMoved) {
+      if (targetExists) {
         try {
-          await rename(backup, target);
-          originalMoved = false;
+          await rename(backup, target, 'restore');
         } catch (rollbackError) {
-          throw new Error(`Upload could not replace the remote file. Its original is preserved at '${backup}', but restoring it to the original name failed: ${errorMessage(rollbackError)}`, { cause: error });
+          throw new Error(`Could not confirm restoration of '${target}'. Check '${backup}' before retrying. ${errorMessage(rollbackError)}`, { cause: error });
         }
       }
       throw error;
     }
-    if (originalMoved) {
+    if (targetExists) {
       try {
         await remove(backup);
       } catch (error) {
-        originalMoved = false;
         throw new Error(`The replacement was uploaded, but its backup could not be removed from '${backup}': ${errorMessage(error)}`, { cause: error });
       }
-      originalMoved = false;
     }
   } finally {
-    await remove(staging).catch(() => undefined);
+    if (!published) await remove(staging).catch(() => undefined);
+    for (const partial of abandoned) await remove(partial).catch(() => undefined);
   }
 }
 
