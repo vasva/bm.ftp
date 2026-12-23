@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.0.1 — 2026-12-23
+
+- Changed **Rename** from F2 to F6 in both panes. When Rename handles F6, the shortcut no longer propagates to VS Code.
+- Added **Cancel** to the first SFTP host key prompt. Escape now rejects the key before password authentication.
+- Protected recursive SFTP deletion against server root paths and invalid names in directory listings.
+- Fixed downloads of folders whose names start with punctuation, including `_foo` and `-foo`.
+- After an FTP or FTPS server returns 550 when removing a directory, bm.ftp checks the parent listing without retrying the deletion.
+- Cancelled pending dialogs when the panel is hidden, reloaded or cannot receive the prompt, so other operations can continue.
+- Fixed MCP pane acknowledgements timing out behind long transfers.
+- Kept manual downloads in the folder selected at the start of the batch and blocked MCP navigation during a copy.
+- Protected connection drafts from unrelated folder refreshes. Changing servers clears the previous password, and connection fields are locked during sign-in.
+- Manual downloads now check for local file changes before replacing a file, even after the user has approved the replacement.
+- On activation, bm.ftp refreshes the launcher and server path for existing Codex MCP installations after an extension update.
+- Remote **Mkdir** now reports a name conflict when the folder already exists. Copying into an existing folder still merges its contents.
+- Fixed nested downloads to the root of a local drive.
+- Updated transfer, deletion and connection messages to reflect the active FTP, FTPS or SFTP protocol.
+- Corrected the MCP access prompt and troubleshooting guidance to explain that downloads and renames require confirmation.
+- Clarified that MCP can navigate the local pane and list remote directories without changing the remote pane.
+- Added a final destination check after each upload. If an unexpected file appears during transfer, bm.ftp stops before renaming the temporary file.
+- Limited remote **View** previews to 5 MiB, including when the server reports an incorrect size. Larger files can still be copied locally.
+- Excluded test results and SSH library test fixtures from the VSIX package.
+
 ## 1.0.0 — 2026-12-23
 
 - Added **Rename** and the F2 shortcut for individual files and folders in either pane. The renamed item stays selected.

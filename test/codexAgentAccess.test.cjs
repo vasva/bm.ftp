@@ -4,7 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { AgentBridge } = require('../out/agentBridge.js');
-const { publishCodexGrant, installCodexLauncher, installCodexServerEntry, getCodexRuntimePaths, isCodexConfigured } = require('../out/codexAgentAccess.js');
+const { publishCodexGrant, installCodexLauncher, installCodexServerEntry, getCodexRuntimePaths, refreshConfiguredCodexRuntime, isCodexConfigured } = require('../out/codexAgentAccess.js');
 
 let registryPromise;
 async function registryModule() {
@@ -120,7 +120,7 @@ test('Codex discovery accepts a local-only bridge while FTP is disconnected', as
 
 test('Codex discovery fails closed when there is no live grant', async (t) => {
   const { grants } = await registry(t);
-  await assert.rejects((await registryModule()).findGrantedBridge(grants), /not currently granted/);
+  await assert.rejects((await registryModule()).findGrantedBridge(grants), /not currently granted.*Downloads and renames require confirmation/);
 });
 
 test('Codex discovery rejects multiple live grants instead of selecting a window', async (t) => {
@@ -129,11 +129,23 @@ test('Codex discovery rejects multiple live grants instead of selecting a window
   const second = await bridge(t);
   await publishCodexGrant(grants, first, 'generation-one', '/extension/mcp/server.mjs');
   await publishCodexGrant(grants, second, 'generation-two', '/extension/mcp/server.mjs');
-  await assert.rejects((await registryModule()).findGrantedBridge(grants), /more than one FTP session/i);
+  await assert.rejects((await registryModule()).findGrantedBridge(grants), /more than one bm\.ftp session/i);
 });
 
 test('Codex discovery rejects an insecure registry directory', async (t) => {
   const { grants } = await registry(t);
   await fs.chmod(grants, 0o755);
   await assert.rejects((await registryModule()).findGrantedBridge(grants), /private directory/);
+});
+
+test('activation refreshes only an existing Codex installation and does not grant access', async (t) => {
+  const { root } = await registry(t);
+  const paths = getCodexRuntimePaths(root);
+  await refreshConfiguredCodexRuntime(root, path.resolve('.'));
+  await assert.rejects(fs.stat(paths.runtime), { code: 'ENOENT' });
+  await installCodexLauncher(path.resolve('mcp/codex-launcher.mjs'), paths.runtime, paths.launcher);
+  await installCodexServerEntry(paths.serverEntry, path.join(root, 'old', 'server.mjs'));
+  await refreshConfiguredCodexRuntime(root, path.resolve('.'));
+  assert.equal(JSON.parse(await fs.readFile(paths.serverEntry, 'utf8')).entrypoint, path.resolve('mcp/server.mjs'));
+  await assert.rejects(fs.stat(paths.grants), { code: 'ENOENT' });
 });

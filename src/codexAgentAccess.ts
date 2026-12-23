@@ -61,6 +61,13 @@ export async function isCodexConfigured(runtime: string): Promise<boolean> {
   }
 }
 
+export async function refreshConfiguredCodexRuntime(globalStoragePath: string, extensionPath: string): Promise<void> {
+  const paths = getCodexRuntimePaths(globalStoragePath);
+  if (process.platform === 'win32' || !await isCodexConfigured(paths.runtime)) return;
+  await installCodexLauncher(path.join(extensionPath, 'mcp', 'codex-launcher.mjs'), paths.runtime, paths.launcher);
+  await installCodexServerEntry(paths.serverEntry, path.join(extensionPath, 'mcp', 'server.mjs'));
+}
+
 export async function publishCodexGrant(grantsDirectory: string, bridge: AgentBridge, generation: string): Promise<string> {
   const parentInfo = await fs.lstat(path.dirname(grantsDirectory));
   if (parentInfo.isSymbolicLink() || !parentInfo.isDirectory() || parentInfo.uid !== process.getuid?.() || (parentInfo.mode & 0o077) !== 0) {

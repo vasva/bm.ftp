@@ -6,6 +6,18 @@ const os = require('node:os');
 const path = require('node:path');
 const posix = path.posix;
 const { LoopbackSftpServer } = require('./sftp/loopback-server.cjs');
+const { SftpTransport } = require('../out/sftpTransport.js');
+
+test('SFTP recursive delete rejects root and unsafe server entry names', async () => {
+  const transport = new SftpTransport({}, async () => undefined);
+  const removed = [];
+  transport.list = async () => [{ name: '../outside', isFile: true }];
+  transport.remove = async (target) => { removed.push(target); };
+  await assert.rejects(transport.removeDir('/'), /valid SFTP folder/);
+  await assert.rejects(transport.removeDir('/safe/..'), /valid SFTP folder/);
+  await assert.rejects(transport.removeDir('/safe'), /invalid name/);
+  assert.deepEqual(removed, []);
+});
 
 let activePanel;
 let provider;
@@ -196,6 +208,7 @@ test('real SFTP host rejects an untrusted key before auth, then browses home, vi
   await host.navigate('remote', '/home/tester');
   nameAnswer = 'created';
   await host.createFolder('remote');
+  await assert.rejects(host.createFolder('remote'));
   assert.equal((await fs.stat(server.diskPath('/home/tester/created'))).isDirectory(), true);
 
   const upload = path.join(workspaceRoot, 'upload.bin');

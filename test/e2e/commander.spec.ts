@@ -51,6 +51,36 @@ test('connect stays pending until the host responds, then reports failure and ca
   await expect(page.getByRole('button', { name: /alpha-remote\.txt/ })).toBeVisible();
 });
 
+test('disconnected listings preserve the connection draft and failed credentials are cleared when the profile changes', async ({ page }) => {
+  await page.getByRole('textbox', { name: 'Server' }).fill('host-b.test');
+  await page.getByRole('textbox', { name: 'Username' }).fill('user-b');
+  await page.getByLabel('Password').fill('fake-password-b');
+  await deliverHostMessage(page, { type: 'data', localPath: '/workspace/other', localEntries: [], remotePath: '/', remoteEntries: [], connected: false,
+    profile: { host: 'host-a.test', port: 21, username: 'user-a', protocol: 'ftp' } });
+  await expect(page.getByRole('textbox', { name: 'Server' })).toHaveValue('host-b.test');
+  const first = waitForHostMessage(page, 'connect');
+  await page.getByRole('button', { name: 'Connect', exact: true }).click();
+  expect(await first).toMatchObject({ profile: { host: 'host-b.test' }, password: 'fake-password-b' });
+  for (const name of ['Server', 'Port', 'Username', 'Password', 'Connection protocol']) await expect(page.getByLabel(name, { exact: true })).toBeDisabled();
+  await deliverHostMessage(page, { type: 'error', operation: 'connect', error: 'Connection failed' });
+  await page.getByRole('alertdialog').getByRole('button', { name: 'OK' }).click();
+  await page.getByRole('textbox', { name: 'Server' }).fill('host-c.test');
+  await expect(page.getByLabel('Password')).toHaveValue('');
+});
+
+test('agent navigation is rejected during a manual download', async ({ page }) => {
+  await connectMockedFtp(page);
+  await markMockFtpConnected(page);
+  await page.locator('bm-file-pane').nth(1).getByRole('button', { name: /alpha-remote\.txt/ }).click();
+  const copy = waitForHostMessage(page, 'copy');
+  await page.getByRole('button', { name: 'Copy', exact: true }).click();
+  await copy;
+  await deliverHostMessage(page, { type: 'copy-progress', progress: { direction: 'download', name: 'alpha-remote.txt', total: 100, transferred: 25, verified: 0, totalItems: 1, copiedItems: 0, verifiedItems: 0, phase: 'transfer' } });
+  const result = waitForHostMessage(page, 'agent-ui-result');
+  await deliverHostMessage(page, { type: 'agent-ui', requestId: 'nav-during-copy', action: 'navigate', pane: 'local', expectedPath: '/workspace', path: '/workspace/other', entries: [], expiresAt: Date.now() + 10000 });
+  expect(await result).toMatchObject({ requestId: 'nav-during-copy', success: false });
+});
+
 test('disconnect and a dropped connection update the FTP pane from host messages', async ({ page }) => {
   const attempt = connectMockedFtp(page);
   await attempt;
@@ -314,10 +344,12 @@ test('saved connection delete confirms the exact row and handles pending and emp
   await expect(savedList.locator('.saved-item')).toHaveCount(1);
   await expect(savedList).toContainText('ssh-user@sftp.example.test:22 · SFTP');
 
+  await page.getByLabel('Password').fill('fake-saved-password');
   const lastDelete = waitForHostMessage(page, 'forget-connection');
   await savedList.getByRole('button', { name: 'Forget saved connection ssh-user@sftp.example.test:22 · SFTP' }).click();
   await confirmation.getByRole('button', { name: 'Forget connection' }).click();
   expect(await lastDelete).toMatchObject({ type: 'forget-connection', profile: sftp });
+  await expect(page.getByLabel('Password')).toHaveValue('');
   await expect(saved).toBeDisabled();
   await deliverHostMessage(page, { type: 'data', savedProfiles: [] });
   await expect(saved).toBeHidden();
@@ -462,20 +494,41 @@ test('Rename sits between Copy and Mkdir and follows the renamed local file', as
   await expect(page.getByRole('button', { name: /new\.txt/ })).toHaveClass(/selected/);
   await page.getByRole('button', { name: /beta\.txt/ }).click({ modifiers: ['Meta'] });
   await expect(rename).toBeDisabled();
-  await page.keyboard.press('F2');
+  await page.keyboard.press('F6');
   expect(await getHostMessages(page, 'rename')).toHaveLength(1);
 });
 
-test('Rename via F2 targets a remote folder and ignores text inputs', async ({ page }) => {
+test('Rename via F6 targets a remote folder and ignores text inputs', async ({ page }) => {
   await connectMockedFtp(page);
   await markMockFtpConnected(page);
   const folder = page.locator('bm-file-pane').nth(1).getByRole('button', { name: /^folder/ });
   await folder.click();
-  await page.getByRole('searchbox', { name: 'Filter remote files' }).press('F2');
-  expect(await getHostMessages(page, 'rename')).toHaveLength(0);
-  const request = waitForHostMessage(page, 'rename');
+  await expect(page.getByRole('button', { name: 'Rename', exact: true })).toHaveAttribute('title', 'Rename (F6)');
   await folder.press('F2');
+  expect(await getHostMessages(page, 'rename')).toHaveLength(0);
+  await page.getByRole('searchbox', { name: 'Filter remote files' }).press('F6');
+  expect(await getHostMessages(page, 'rename')).toHaveLength(0);
+  await page.evaluate(() => {
+    window.addEventListener('keydown', (event) => {
+      if (event.key === 'F6') document.body.dataset.forwardedF6 = 'true';
+    });
+  });
+  const request = waitForHostMessage(page, 'rename');
+  await folder.press('F6');
   expect(await request).toMatchObject({ pane: 'remote', path: '/folder' });
+  expect(await page.locator('body').getAttribute('data-forwarded-f6')).toBeNull();
+});
+
+test('Escape rejects the first SSH host key', async ({ page }) => {
+  await deliverHostMessage(page, {
+    type: 'show-message', requestId: 'trust', title: 'Trust SSH host key?', message: 'Test fingerprint',
+    severity: 'warning', cancelLabel: 'Cancel', confirmLabel: 'Trust key and connect'
+  });
+  const dialog = page.getByRole('alertdialog', { name: 'Trust SSH host key?' });
+  await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeVisible();
+  const result = waitForHostMessage(page, 'message-dialog-result');
+  await page.keyboard.press('Escape');
+  expect(await result).toMatchObject({ requestId: 'trust', confirmed: false });
 });
 
 test('Rename validates a single name and supports Cancel, Escape and Enter', async ({ page }) => {
@@ -529,6 +582,28 @@ test('Mkdir opens an empty name field and keeps Create gold', async ({ page }) =
   expect(await result).toMatchObject({ requestId: 'mkdir', confirmed: true, name: 'New projects' });
   await expect(dialog).toBeHidden();
 });
+
+for (const action of ['Enter', 'Escape', 'Cancel']) {
+  test(`Mkdir ${action === 'Enter' ? 'confirms' : 'cancels'} with ${action}`, async ({ page }) => {
+    const request = waitForHostMessage(page, 'create-folder');
+    await page.getByRole('button', { name: 'Mkdir' }).click();
+    expect(await request).toMatchObject({ pane: 'local' });
+    await deliverHostMessage(page, {
+      type: 'show-message', requestId: 'mkdir', title: 'New folder', message: 'Folder name',
+      name: '', hint: '/workspace', cancelLabel: 'Cancel', confirmLabel: 'Create'
+    });
+    const dialog = page.getByRole('dialog', { name: 'New folder' });
+    const input = dialog.getByRole('textbox', { name: 'Folder name' });
+    await input.fill('New projects');
+    if (action === 'Cancel') await dialog.getByRole('button', { name: 'Cancel' }).click();
+    else await input.press(action);
+    await expect(dialog).toBeHidden();
+    expect(await getHostMessages(page, 'message-dialog-result')).toEqual([{
+      type: 'message-dialog-result', requestId: 'mkdir', confirmed: action === 'Enter',
+      ...(action === 'Enter' ? { name: 'New projects' } : {})
+    }]);
+  });
+}
 
 test('Mkdir is disabled for disconnected FTP and sends the selected pane contract', async ({ page }) => {
   const mkdir = page.getByRole('button', { name: 'Mkdir' });

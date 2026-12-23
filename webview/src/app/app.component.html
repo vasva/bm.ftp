@@ -1,5 +1,5 @@
 <div class="commander-background" [inert]="modalOpen" [attr.aria-hidden]="modalOpen ? 'true' : null">
-  <bm-connection-bar [profile]="profile" [password]="password" [connected]="connected" [busy]="busy || forgetRequestPending" [logoUrl]="logoUrl" [savedProfiles]="savedProfiles" [agentAccessActive]="agentAccessActive" [agentRemoteAccess]="agentRemoteAccess" [agentAccessPending]="agentAccessPending"
+  <bm-connection-bar [profile]="profile" [password]="password" [connected]="connected" [connecting]="connecting" [busy]="busy || connecting || forgetRequestPending" [logoUrl]="logoUrl" [savedProfiles]="savedProfiles" [agentAccessActive]="agentAccessActive" [agentRemoteAccess]="agentRemoteAccess" [agentAccessPending]="agentAccessPending"
     (profileChange)="updateProfile($event)" (passwordChange)="password = $event"
     (savedProfileSelected)="selectSavedProfile($event)" (forgetRequested)="forgetSavedProfile($event)"
     (connectRequested)="connect()" (disconnectRequested)="disconnect()" (agentAccessToggleRequested)="toggleAgentAccess()"></bm-connection-bar>

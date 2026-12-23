@@ -6,6 +6,16 @@ const path = require('node:path');
 const { planLocalCopyNames } = require('../out/localCopyNames.js');
 const { downloadAtomically } = require('../out/core.js');
 
+test('root entries are planned before children of punctuation-prefixed folders', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'bmftp-name-root-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const items = ['_foo', '_foo/a.txt', '-foo', '-foo/b.txt'].map((relativePath) => ({
+    relativePath, kind: relativePath.includes('/') ? 'file' : 'directory'
+  }));
+  const names = await planLocalCopyNames(root, items);
+  for (const item of items) assert.equal(names.get(item.relativePath), item.relativePath);
+});
+
 test('name planning follows destination filesystem semantics and maps nested paths', async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'bmftp-name-test-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));

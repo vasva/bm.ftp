@@ -17,6 +17,8 @@ import { ConnectionProfile, FileEntry, OperationQueue, downloadAtomically, getPa
 import { LAST_PROFILE_KEY, SAVED_PROFILES_KEY, addSavedProfile, profileIdentity, readSavedProfiles, removeSavedProfile } from './savedConnections';
 import { planLocalCopyNames } from './localCopyNames';
 
+const MAX_PREVIEW_BYTES = 5 * 1024 * 1024;
+
 type Pane = 'local' | 'remote';
 
 interface PanelMessage {
@@ -157,14 +159,14 @@ export class CommanderPanel {
       const connectionRevision = panel.connectionRevision;
       const accessRevision = panel.agentAccessRevision;
       const localRoot = await fs.realpath(path.parse(os.homedir()).root);
-      if (!panel.isGrantSessionCurrent(sessionId, connectionRevision) || panel.agentAccessRevision !== accessRevision) throw new Error('Agent access or the FTP session changed while access was being granted. Try again.');
+      if (!panel.isGrantSessionCurrent(sessionId, connectionRevision) || panel.agentAccessRevision !== accessRevision) throw new Error('Agent access or the remote session changed while access was being granted. Try again.');
       const confirmed = await panel.showMessageDialog({
         title: 'Allow AI agent access?',
-        message: `Allow the agent to list, search, and read text files under local filesystem root '${localRoot}' and FTP root '/'${remoteConnected ? ' on the connected server' : ' on any server connected later'}? Local and remote text contents may be sent to the AI model. The agent can navigate panes, change selections, request downloads into the local root and request local or remote renames. Each download and rename requires your confirmation. It cannot upload or delete files through this access. Access remains authorized across FTP connections until revoked or bm.ftp closes.`,
+        message: `Allow the agent to list, search, and read text files under local filesystem root '${localRoot}' and remote root '/'${remoteConnected ? ' on the connected server' : ' on any server connected later'}? Local and remote text contents may be sent to the AI model. The agent can navigate the local pane, change selections, request downloads into the local root and request local or remote renames. Each download and rename requires your confirmation. It cannot upload or delete files through this access. Access remains authorized across server connections until revoked or bm.ftp closes.`,
         severity: 'warning', cancelLabel: 'Cancel', confirmLabel: 'Grant agent access'
       });
       if (!confirmed) return;
-      if (!panel.isGrantSessionCurrent(sessionId, connectionRevision) || panel.agentAccessRevision !== accessRevision) throw new Error('Agent access or the FTP session changed while access was being granted. Try again.');
+      if (!panel.isGrantSessionCurrent(sessionId, connectionRevision) || panel.agentAccessRevision !== accessRevision) throw new Error('Agent access or the remote session changed while access was being granted. Try again.');
       if (panel.agentBridge && panel.localAgentRoot) {
         if (panel.localAgentRoot !== localRoot) throw new Error('The granted local root changed. Revoke access and grant it again.');
         panel.agentRoot = '/';
@@ -200,7 +202,7 @@ export class CommanderPanel {
     await vscode.env.clipboard.writeText(snippet);
     CommanderPanel.showMessage(context, {
       title: 'Codex configuration copied',
-      message: 'One-time Codex MCP configuration copied. Add it to Codex config.toml and reload Codex MCP servers. Future FTP sessions can be granted from bm.ftp without restarting Codex.',
+      message: 'One-time Codex MCP configuration copied. Add it to Codex config.toml and reload Codex MCP servers. Future remote sessions can be granted from bm.ftp without restarting Codex.',
       severity: 'info'
     });
   }
@@ -216,6 +218,7 @@ export class CommanderPanel {
   private profile: ConnectionProfile | undefined;
   private savedProfiles: ConnectionProfile[] = [];
   private profilesLoaded = false;
+  private manualCopyActive = false;
   private readonly operationQueue = new OperationQueue();
   private agentBridge: AgentBridge | undefined;
   private agentGrantPending = false;
@@ -250,7 +253,23 @@ export class CommanderPanel {
         }
         return;
       }
+      // Acknowledgements and webview restarts must not wait behind a transfer or a modal.
+      if (message.type === 'agent-ui-result') {
+        if (message.requestId) this.agentUiRequests.get(message.requestId)?.(message);
+        return;
+      }
+      if (message.type === 'ready') {
+        if (this.webviewReady) this.cancelDialogs();
+        this.webviewReady = true;
+        for (const dialog of this.pendingMessageDialogs.splice(0)) void this.deliverDialog(dialog);
+      }
       void this.enqueue(() => this.handleMessage(message));
+    }, undefined, context.subscriptions);
+    this.panel.onDidChangeViewState?.(() => {
+      if (!this.panel.visible) {
+        this.webviewReady = false;
+        this.cancelDialogs();
+      }
     }, undefined, context.subscriptions);
     this.panel.onDidDispose(() => {
       this.shutdown();
@@ -262,11 +281,26 @@ export class CommanderPanel {
     return this.operationQueue.enqueue(operation);
   }
 
-  private shutdown(): void {
-    this.disposed = true;
+  private cancelDialogs(): void {
     for (const resolve of this.messageDialogRequests.values()) resolve(false);
     this.messageDialogRequests.clear();
     this.pendingMessageDialogs.length = 0;
+  }
+
+  private async deliverDialog(message: PanelMessage): Promise<void> {
+    const id = message.requestId!;
+    try {
+      if (await this.panel.webview.postMessage(message)) return;
+    } catch {
+      // The panel may have been destroyed before delivery.
+    }
+    this.messageDialogRequests.get(id)?.(false);
+    this.messageDialogRequests.delete(id);
+  }
+
+  private shutdown(): void {
+    this.disposed = true;
+    this.cancelDialogs();
     this.stopConnectionMonitor();
     this.revokeAgentAccess();
     this.operationQueue.close();
@@ -304,13 +338,8 @@ export class CommanderPanel {
     if (this.disposed) return;
     try {
       switch (message.type) {
-        case 'agent-ui-result':
-          if (message.requestId) this.agentUiRequests.get(message.requestId)?.(message);
-          break;
         case 'ready':
           await this.sendInitialState();
-          this.webviewReady = true;
-          for (const dialog of this.pendingMessageDialogs.splice(0)) this.post(dialog);
           break;
         case 'toggle-agent-access':
           if (this.agentGrantPending) break;
@@ -459,7 +488,7 @@ export class CommanderPanel {
     const confirmed = await this.showMessageDialog({
       title: changed ? 'SSH host key changed' : 'Trust SSH host key?',
       message: changed ? `${message}\n\nVerify the new key before replacing the saved trust record.` : message,
-      severity: 'warning', cancelLabel: changed ? 'Cancel' : '', confirmLabel: action,
+      severity: 'warning', cancelLabel: 'Cancel', confirmLabel: action,
       confirmTone: changed ? 'danger' : 'primary'
     });
     if (confirmed) return changed ? 'replace' : 'trust';
@@ -491,6 +520,7 @@ export class CommanderPanel {
   }
 
   private async copy(source: Pane | undefined, selectedPaths: string[]): Promise<void> {
+    this.manualCopyActive = true;
     try {
       await this.copyItems(source, selectedPaths);
     } catch (error) {
@@ -499,6 +529,7 @@ export class CommanderPanel {
       }
       throw error;
     } finally {
+      this.manualCopyActive = false;
       this.post({ type: 'copy-preparation', preparation: null });
       this.copyProgress = undefined;
       this.post({ type: 'copy-progress', progress: null });
@@ -508,6 +539,7 @@ export class CommanderPanel {
   private async copyItems(source: Pane | undefined, requestedPaths: string[]): Promise<void> {
     if (!source || !requestedPaths.length) return;
     this.requireConnection();
+    const localRoot = path.resolve(this.localPath);
     const paths = [...new Set(requestedPaths)];
     this.postPreparation('Scanning files', '', 0);
     let items = source === 'local'
@@ -516,7 +548,7 @@ export class CommanderPanel {
     if (this.disposed) return;
     if (source === 'remote') {
       this.postPreparation('Planning destination names', '', 0, items.length);
-      const names = await planLocalCopyNames(this.localPath, items, (item, completed) => this.postPreparation('Planning destination names', item.relativePath, completed, items.length));
+      const names = await planLocalCopyNames(localRoot, items, (item, completed) => this.postPreparation('Planning destination names', item.relativePath, completed, items.length));
       if (this.disposed) return;
       items = items.map((item) => ({ ...item, originalPath: item.relativePath, relativePath: names.get(item.relativePath)! }));
       const renamed = items.filter((item) => item.originalPath !== item.relativePath);
@@ -533,7 +565,8 @@ export class CommanderPanel {
     }
     const total = items.filter((item) => item.kind === 'file').reduce((sum, item) => sum + item.size, 0);
     this.postPreparation('Checking destination', '', 0, items.length);
-    const conflicts = await this.checkCopyDestinations(source, items);
+    const localConflicts = new Map<string, LocalFileStat>();
+    const conflicts = await this.checkCopyDestinations(source, items, localRoot, localConflicts);
     if (this.disposed) return;
     if (conflicts.length) {
       const names = conflicts.slice(0, 8);
@@ -549,7 +582,7 @@ export class CommanderPanel {
     }
     if (this.disposed) return;
     this.postPreparation('Rechecking destination', '', 0, items.length);
-    const recheckedConflicts = await this.checkCopyDestinations(source, items, 'Rechecking destination');
+    const recheckedConflicts = await this.checkCopyDestinations(source, items, localRoot, localConflicts, 'Rechecking destination');
     if (this.disposed) return;
     if (recheckedConflicts.some((name) => !conflicts.includes(name))) {
       throw new Error('A destination file appeared while confirmation was open. Review the folder and copy again.');
@@ -564,7 +597,7 @@ export class CommanderPanel {
         if (this.disposed) return;
         this.postPreparation('Checking destination folders', item.relativePath, checkedDirectories++, destinationDirectories.length);
         try {
-          const stat = await fs.lstat(path.resolve(this.localPath, ...item.relativePath.split('/')));
+          const stat = await fs.lstat(path.resolve(localRoot, ...item.relativePath.split('/')));
           if (item.originalPath && item.originalPath !== item.relativePath) throw new Error(`The renamed destination '${item.relativePath}' appeared while preparing the copy. Copy again.`);
           if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(`The local destination '${item.relativePath}' is not a safe folder.`);
           existingDirectories.add(item.relativePath);
@@ -586,7 +619,7 @@ export class CommanderPanel {
           const target = posix.join(this.remotePath, ...item.relativePath.split('/'));
           await this.client.ensureDir(target, this.remotePath);
         } else {
-          const target = path.resolve(this.localPath, ...item.relativePath.split('/'));
+          const target = path.resolve(localRoot, ...item.relativePath.split('/'));
           if (existingDirectories.has(item.relativePath)) {
             const stat = await fs.lstat(target);
             if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(`The local destination '${item.relativePath}' is not a safe folder.`);
@@ -601,6 +634,7 @@ export class CommanderPanel {
         this.updateCopyProgress({ name: item.relativePath, phase: 'transfer' });
         if (source === 'local') {
           const target = posix.join(this.remotePath, ...item.relativePath.split('/'));
+          const replace = recheckedConflicts.includes(item.relativePath);
           await replaceRemoteFile(
             async (stagingPath) => {
               await this.runTrackedTransfer('upload', total, item.size, completedTransferred, () => this.client.uploadFrom(item.sourcePath, stagingPath));
@@ -608,21 +642,28 @@ export class CommanderPanel {
               this.updateCopyProgress({ transferred: completedTransferred, phase: 'verify' });
               const uploadedSize = await this.client.size(stagingPath);
               if (uploadedSize !== item.size) throw new Error(`Upload validation failed for '${item.relativePath}': expected ${item.size} bytes, received ${uploadedSize}.`);
+              const entries = await this.client.list(posix.dirname(target));
+              const current = entries.find((entry) => entry.name === posix.basename(target));
+              if (current && (!replace || !current.isFile || current.isSymbolicLink)) {
+                throw new Error(`The destination '${item.relativePath}' changed during upload. Review the folder and copy again.`);
+              }
             },
             target,
-            conflicts.includes(item.relativePath),
+            replace,
             (from, to) => this.client.rename(from, to).then(() => undefined),
             (remotePath) => this.client.remove(remotePath).then(() => undefined)
           );
         } else {
-          const target = path.resolve(this.localPath, ...item.relativePath.split('/'));
+          const target = path.resolve(localRoot, ...item.relativePath.split('/'));
+          const conflict = localConflicts.get(target);
           await downloadAtomically(target, async (stagingPath) => {
             await this.runTrackedTransfer('download', total, item.size, completedTransferred, () => this.client.downloadTo(stagingPath, item.sourcePath));
             completedTransferred += item.size;
             this.updateCopyProgress({ transferred: completedTransferred, phase: 'verify' });
             const downloadedSize = (await fs.stat(stagingPath)).size;
             if (downloadedSize !== item.size) throw new Error(`Download validation failed for '${item.relativePath}': expected ${item.size} bytes, received ${downloadedSize}.`);
-          }, conflicts.includes(item.relativePath));
+            if (conflict) assertUnchangedFile(target, conflict, await fs.lstat(target));
+          }, Boolean(conflict));
         }
         completedVerified += item.size;
         this.updateCopyProgress({
@@ -638,7 +679,7 @@ export class CommanderPanel {
       throw error;
     }
 
-    const remoteLabel = this.profile?.protocol === 'sftp' ? 'to the SFTP server' : 'to FTP';
+    const remoteLabel = `to ${this.client.protocol.toUpperCase()}`;
     await this.reportTransfer(`Copied ${items.length} item${items.length === 1 ? '' : 's'} ${source === 'local' ? remoteLabel : 'to the local folder'}.`);
     const changed = completed.filter((item) => item.originalPath && item.originalPath !== item.relativePath);
     if (changed.length) this.post({
@@ -749,17 +790,17 @@ export class CommanderPanel {
     return items;
   }
 
-  private async checkCopyDestinations(source: Pane, items: CopyItem[], phase = 'Checking destination'): Promise<string[]> {
+  private async checkCopyDestinations(source: Pane, items: CopyItem[], localRoot: string, localConflicts: Map<string, LocalFileStat>, phase = 'Checking destination'): Promise<string[]> {
     let checked = 0;
     const progress = (item: CopyItem): void => this.postPreparation(phase, item.relativePath, ++checked, items.length);
     if (source === 'remote') {
-      const root = path.resolve(this.localPath);
       const conflicts: string[] = [];
       for (const item of items) {
         if (this.disposed) return conflicts;
         progress(item);
-        const target = path.resolve(root, ...item.relativePath.split('/'));
-        if (path.dirname(target) !== root && !target.startsWith(`${root}${path.sep}`)) throw new Error('A selected item would escape the local destination folder.');
+        const target = path.resolve(localRoot, ...item.relativePath.split('/'));
+        const relative = path.relative(localRoot, target);
+        if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error('A selected item would escape the local destination folder.');
         let stat: Awaited<ReturnType<typeof fs.lstat>>;
         try {
           stat = await fs.lstat(target);
@@ -771,7 +812,13 @@ export class CommanderPanel {
         if (stat.isSymbolicLink()) throw new Error(`The local destination '${item.relativePath}' is a symbolic link.`);
         if (item.kind === 'directory' && !stat.isDirectory()) throw new Error(`The local destination '${item.relativePath}' is a file, not a folder.`);
         if (item.kind === 'file' && stat.isDirectory()) throw new Error(`The local destination '${item.relativePath}' is a folder, not a file.`);
-        if (item.kind === 'file') conflicts.push(item.relativePath);
+        if (item.kind === 'file') {
+          if (!stat.isFile()) throw new Error(`The destination '${target}' is not a regular file.`);
+          const previous = localConflicts.get(target);
+          if (previous) assertUnchangedFile(target, previous, stat);
+          else localConflicts.set(target, stat);
+          conflicts.push(item.relativePath);
+        }
       }
       return conflicts;
     }
@@ -877,7 +924,7 @@ export class CommanderPanel {
       await fs.mkdir(path.join(this.localPath, folderName));
     } else {
       const target = posix.join(this.remotePath, folderName);
-      await this.client.ensureDir(target, this.remotePath);
+      await this.client.createDir(target);
     }
     await this.reportTransfer(`Created folder ${folderName}.`);
   }
@@ -891,16 +938,17 @@ export class CommanderPanel {
     const names = targets.slice(0, 8).map((target) => target.kind === 'directory' ? `${target.name}/` : target.name);
     if (targets.length > names.length) names.push(`… and ${targets.length - names.length} more`);
     const location = pane === 'local' ? this.localPath : this.remotePath;
+    const protocol = this.client.protocol.toUpperCase();
     const folderNote = targets.some((target) => target.kind === 'directory')
       ? pane === 'local'
         ? 'Selected folders and their contents will be moved to the system Trash when supported.'
-        : 'Selected FTP folders and all their contents will be permanently deleted.'
+        : `Selected ${protocol} folders and all their contents will be permanently deleted.`
       : pane === 'local'
         ? 'Selected files will be moved to the system Trash when supported.'
-        : 'Selected FTP files will be permanently deleted.';
+        : `Selected ${protocol} files will be permanently deleted.`;
     const confirmation = await this.showMessageDialog({
       title: 'Delete selected items?',
-      message: `Delete ${targets.length} selected item${targets.length === 1 ? '' : 's'} from ${pane === 'local' ? 'local' : 'FTP'} folder ${location}?\n\n${names.join('\n')}\n\n${folderNote}`,
+      message: `Delete ${targets.length} selected item${targets.length === 1 ? '' : 's'} from ${pane === 'local' ? 'local' : protocol} folder ${location}?\n\n${names.join('\n')}\n\n${folderNote}`,
       severity: 'warning', cancelLabel: 'Cancel', confirmLabel: 'Delete', confirmTone: 'danger'
     });
     if (this.disposed) return;
@@ -930,7 +978,7 @@ export class CommanderPanel {
       }
     }
 
-    const transfer = `Deleted ${deleted} item${deleted === 1 ? '' : 's'} from ${pane === 'local' ? 'local folder' : 'FTP folder'}.`;
+    const transfer = `Deleted ${deleted} item${deleted === 1 ? '' : 's'} from ${pane === 'local' ? 'local' : protocol} folder.`;
     if (pane === 'local') return this.reportTransfer(transfer);
 
     let remoteEntries: FileEntry[];
@@ -980,7 +1028,7 @@ export class CommanderPanel {
     const targets: Array<{ name: string; path: string; kind: FileEntry['kind'] }> = [];
     for (const target of paths) {
       const entry = entries.find((candidate) => candidate.name !== '.' && candidate.name !== '..' && posix.join(directory, candidate.name) === target);
-      if (!entry) throw new Error('A selected FTP item no longer exists. Refresh the folder and try again.');
+      if (!entry) throw new Error('A selected remote item no longer exists. Refresh the folder and try again.');
       targets.push({ name: entry.name, path: target, kind: entry.isDirectory && !entry.isSymbolicLink ? 'directory' : 'file' });
     }
     return targets;
@@ -1006,6 +1054,7 @@ export class CommanderPanel {
     if (posix.dirname(remotePath) !== normalizeRemotePath(this.remotePath)) throw new Error('Select a file in the current remote folder.');
     const remoteEntry = (await this.client.list(this.remotePath)).find((entry) => posix.join(this.remotePath, entry.name) === remotePath);
     if (!remoteEntry?.isFile) throw new Error('Select a remote file to open.');
+    if (remoteEntry.size > MAX_PREVIEW_BYTES) throw new Error('Remote preview is limited to 5 MiB. Copy the file to open it locally.');
     if (this.disposed) return;
     const token = randomBytes(16).toString('hex');
     CommanderPanel.readonlyDocuments.set(token, { panel: this, path: remotePath, content: await this.readRemoteFile(remotePath) });
@@ -1068,12 +1117,20 @@ export class CommanderPanel {
     this.requireConnection();
     const stream = new PassThrough();
     const chunks: Buffer[] = [];
-    stream.on('data', (chunk: Buffer | string) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    let bytes = 0;
+    const limitError = new Error('Remote preview is limited to 5 MiB. Copy the file to open it locally.');
+    stream.on('data', (chunk: Buffer) => {
+      bytes += chunk.length;
+      if (bytes > MAX_PREVIEW_BYTES) stream.destroy(limitError);
+      else chunks.push(chunk);
+    });
+    const completed = finished(stream);
     try {
-      await this.client.downloadTo(stream, remotePath);
+      await Promise.all([this.client.downloadTo(stream, remotePath), completed]);
     } catch (error) {
-      this.post({ type: 'error', operation: 'open-file', error: `Could not read remote file '${posix.basename(remotePath)}': ${errorMessage(error)}` });
-      throw error;
+      stream.destroy();
+      if (this.client.closed) this.markConnectionLost();
+      throw bytes > MAX_PREVIEW_BYTES ? limitError : error;
     }
     return Buffer.concat(chunks).toString('utf8');
   }
@@ -1083,7 +1140,7 @@ export class CommanderPanel {
   }
 
   private async grantAgentAccess(root: string, localRoot: string, expectedSessionId: string, grantRemote = true, expectedRevision = this.connectionRevision): Promise<void> {
-    if (!this.isGrantSessionCurrent(expectedSessionId, expectedRevision)) throw new Error('The FTP session changed while access was being granted. Try again.');
+    if (!this.isGrantSessionCurrent(expectedSessionId, expectedRevision)) throw new Error('The remote session changed while access was being granted. Try again.');
     this.revokeAgentAccess();
     this.agentRoot = root;
     this.remoteAccessGranted = grantRemote;
@@ -1100,7 +1157,7 @@ export class CommanderPanel {
     if (!this.isGrantSessionCurrent(expectedSessionId, expectedRevision) || this.agentBridge !== bridge) {
       bridge.dispose();
       if (this.agentBridge === bridge) this.revokeAgentAccess();
-      throw new Error('The FTP session changed while access was being granted. Try again.');
+      throw new Error('The remote session changed while access was being granted. Try again.');
     }
     if (process.platform !== 'win32') {
       const runtimePaths = getCodexRuntimePaths(this.context.globalStorageUri.fsPath);
@@ -1111,14 +1168,14 @@ export class CommanderPanel {
             await removeCodexGrant(record);
             bridge.dispose();
             if (this.agentBridge === bridge) this.revokeAgentAccess();
-            throw new Error('The FTP session changed while access was being granted. Try again.');
+            throw new Error('The remote session changed while access was being granted. Try again.');
           }
           this.codexGrantFile = record;
         } catch (error) {
           if (!this.isGrantSessionCurrent(expectedSessionId, expectedRevision) || this.agentBridge !== bridge) throw error;
           void this.showMessageDialog({
             title: 'Codex was not notified',
-            message: `FTP agent access is active in bm.ftp, but Codex could not be notified: ${errorMessage(error)}`,
+            message: `Agent access is active in bm.ftp, but Codex could not be notified: ${errorMessage(error)}`,
             severity: 'warning'
           });
         }
@@ -1170,7 +1227,7 @@ export class CommanderPanel {
       return { sessionId: this.agentSessionId, mcpAvailable: true, connected: true, remoteConnected: this.connected, remoteAccessGranted: this.remoteAccessGranted, protocol: this.connected ? this.profile?.protocol : undefined, allowedRoot: this.agentRoot, localRoot: this.localAgentRoot, capabilities: [...(this.localAgentRoot || this.remoteAccessGranted ? ['rename'] : []), ...(this.remoteAccessGranted ? ['list_directory', 'list_remote_directory', 'select_remote_files', 'search_files', 'read_file', ...(this.localAgentRoot ? ['download_to_local', 'copy_to_local', 'get_copy_status', 'cancel_copy'] : [])] : []), ...(this.localAgentRoot ? ['get_local_pane', 'list_local_directory', 'select_local_files', 'find_local_directories', 'navigate_local', 'search_local_text_and_select', 'read_local_file'] : [])], limits: { maxDirectoryEntries: 1000, maxSearchDepth: 8, maxSearchDirectories: 2000, maxSearchResults: 1000, maxReadBytes: 1048576, maxReadLines: 400 } };
     }
     if (params.sessionId !== this.agentSessionId) {
-      const message = 'The FTP session changed. Initialize the agent connection again.';
+      const message = 'The remote session changed. Initialize the agent connection again.';
       if (request.method === 'download_to_local') {
         const detail = `${message}\nCompleted 0 paths; remaining count is unknown.`;
         this.post({ type: 'error', operation: 'copy', error: detail });
@@ -1268,7 +1325,7 @@ export class CommanderPanel {
       if (signal?.aborted) throw new Error('Rename cancelled.');
       if (pane === 'remote') {
         this.requireRemoteAgentGrant(bridge, sessionId, revision);
-        if (this.agentRoot !== root) throw new Error('The FTP root changed.');
+        if (this.agentRoot !== root) throw new Error('The remote root changed.');
       } else {
         this.requireAgentGrant(bridge, sessionId);
         if (this.localAgentRoot !== root || this.localAgentGrantId !== grantId) throw new Error('Local agent access changed.');
@@ -1326,7 +1383,7 @@ export class CommanderPanel {
       try { onProgress?.(progress); } catch { /* Progress is advisory and must not interrupt the transfer. */ }
     };
     if (!Array.isArray(params.paths) || !params.paths.length || params.paths.some((p) => typeof p !== 'string' || !p)) throw new Error('Provide exact remote paths.');
-    if ((params.paths as string[]).some((p) => p.split('/').includes('..'))) throw new Error('Path traversal is outside the granted FTP root.');
+    if ((params.paths as string[]).some((p) => p.split('/').includes('..'))) throw new Error('Path traversal is outside the granted remote root.');
     if (typeof params.destination !== 'string' || !params.destination) throw new Error('Provide a local destination.');
     const sources = [...new Set((params.paths as string[]).map((p) => this.resolveAgentPath(p)))];
     if (sources.some((p) => p === this.agentRoot)) throw new Error('Select files or folders below the remote root.');
@@ -1495,8 +1552,7 @@ export class CommanderPanel {
           if ((await fs.stat(staging)).size !== item.size) throw new Error(`Download validation failed for '${item.sourcePath}'.`);
           await verifyParent(target);
           if (conflict) {
-            const currentTarget = await fs.lstat(target);
-            if (!currentTarget.isFile() || currentTarget.isSymbolicLink() || currentTarget.dev !== conflict.dev || currentTarget.ino !== conflict.ino || currentTarget.size !== conflict.size || currentTarget.mtimeMs !== conflict.mtimeMs || currentTarget.ctimeMs !== conflict.ctimeMs) throw new Error(`Destination changed after confirmation: '${target}'.`);
+            assertUnchangedFile(target, conflict, await fs.lstat(target));
             check();
             await fs.rename(staging, target);
           } else await fs.link(staging, target);
@@ -1634,6 +1690,7 @@ export class CommanderPanel {
       return { matches, visitedDirectories: visited, skipped, truncated: truncated || pending.length > 0 };
     }
     if (method === 'navigate_local') {
+      if (this.manualCopyActive) throw new Error('Wait for the copy to finish before changing the local folder.');
       const revision = this.localRevision;
       const oldPath = this.localPath;
       const target = await this.resolveLocalAgentPath(root, String(params.path ?? ''));
@@ -1812,7 +1869,7 @@ export class CommanderPanel {
         this.stopConnectionMonitor();
         this.client.close();
         this.advanceConnectionRevision();
-        this.post({ type: 'data', remotePath: this.remotePath, remoteEntries: [], profile: this.profile, connected: false, transfer: 'Server connection closed after an oversized agent read.' });
+        this.post({ type: 'data', remotePath: this.remotePath, remoteEntries: [], connected: false, transfer: 'Server connection closed after an oversized agent read.' });
         throw new Error('File exceeded the 1 MiB read limit. The server connection closed to stop the transfer; reconnect before continuing.');
       }
       throw error;
@@ -1840,9 +1897,9 @@ export class CommanderPanel {
 
   private requireRemoteAgentGrant(bridge: AgentBridge, sessionId: unknown, connectionRevision: number): void {
     this.requireAgentGrant(bridge, sessionId);
-    if (this.connectionRevision !== connectionRevision) throw new Error('The FTP connection changed during the request.');
-    if (!this.connected) throw new Error('Remote FTP access is unavailable because the server is disconnected.');
-    if (!this.remoteAccessGranted) throw new Error('Remote FTP agent access is not granted for this connection.');
+    if (this.connectionRevision !== connectionRevision) throw new Error('The remote connection changed during the request.');
+    if (!this.connected) throw new Error('Remote access is unavailable because the server is disconnected.');
+    if (!this.remoteAccessGranted) throw new Error('Remote agent access is not granted for this connection.');
   }
 
   private async assertAgentDirectoryPath(directory: string, bridge: AgentBridge, sessionId: unknown, connectionRevision: number): Promise<void> {
@@ -1866,7 +1923,7 @@ export class CommanderPanel {
   }
 
   private requestDialog(options: MessageDialogOptions, signal?: AbortSignal): Promise<{ confirmed: boolean; name?: string }> {
-    if (this.disposed) return Promise.resolve({ confirmed: false });
+    if (this.disposed || this.panel.visible === false) return Promise.resolve({ confirmed: false });
     const requestId = randomBytes(16).toString('hex');
     const message: PanelMessage = {
       type: 'show-message', requestId, title: options.title, message: options.message,
@@ -1888,7 +1945,7 @@ export class CommanderPanel {
         signal?.removeEventListener('abort', abort);
         resolve({ confirmed, name });
       });
-      if (this.webviewReady) this.post(message);
+      if (this.webviewReady) void this.deliverDialog(message);
       else this.pendingMessageDialogs.push(message);
     });
   }
@@ -1920,7 +1977,7 @@ export class CommanderPanel {
     }
     this.post({
       type: 'data', remotePath: this.remotePath,
-      remoteEntries, profile: this.profile, connected: this.connected
+      remoteEntries, ...(this.connected ? { profile: this.profile } : {}), connected: this.connected
     });
   }
 
@@ -1945,7 +2002,7 @@ export class CommanderPanel {
 
     this.post({
       type: 'data', remotePath: this.remotePath,
-      remoteEntries, ...(includeProfile ? { profile: this.profile } : {}), connected: this.connected, transfer
+      remoteEntries, ...(includeProfile && this.connected ? { profile: this.profile } : {}), connected: this.connected, transfer
     });
   }
 
@@ -1994,8 +2051,8 @@ export class CommanderPanel {
     this.client.close();
     this.advanceConnectionRevision();
     this.post({
-      type: 'data', remotePath: this.remotePath, remoteEntries: [], profile: this.profile,
-      connected: false, transfer: `${this.profile?.protocol === 'sftp' ? 'SFTP' : 'FTP'} connection lost. Click Connect to reconnect.`
+      type: 'data', remotePath: this.remotePath, remoteEntries: [],
+      connected: false, transfer: `${this.client.protocol.toUpperCase()} connection lost. Click Connect to reconnect.`
     });
   }
 
@@ -2025,6 +2082,15 @@ function mapRemoteEntries(entries: RemoteEntry[], directory: string): FileEntry[
       modifiedTime: entry.modifiedAt?.getTime()
     }))
     .sort(sortEntries);
+}
+
+type LocalFileStat = Awaited<ReturnType<typeof fs.lstat>>;
+
+function assertUnchangedFile(target: string, before: LocalFileStat, current: LocalFileStat): void {
+  if (!current.isFile() || current.dev !== before.dev || current.ino !== before.ino || current.size !== before.size
+    || current.mtimeMs !== before.mtimeMs || current.ctimeMs !== before.ctimeMs) {
+    throw new Error(`Destination changed after confirmation: '${target}'.`);
+  }
 }
 
 function validateRename(pane: Pane, value: string): string | undefined {

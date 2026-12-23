@@ -20,6 +20,7 @@ export class FtpTransport implements RemoteTransport {
   async list(directory: string): Promise<RemoteEntry[]> {
     return (await this.client.list(directory)).map(({ name, size, isFile, isDirectory, isSymbolicLink, modifiedAt }) => ({ name, size, isFile, isDirectory, isSymbolicLink, modifiedAt }));
   }
+  async createDir(directory: string): Promise<void> { await this.client.send(`MKD ${directory}`); }
   async ensureDir(directory: string, restoreDirectory?: string): Promise<void> {
     await this.client.ensureDir(directory);
     if (restoreDirectory) await this.client.cd(restoreDirectory);
@@ -42,7 +43,14 @@ export class FtpTransport implements RemoteTransport {
       else if (entry.isDirectory) await this.removeDir(child);
       else throw new Error(`Cannot safely delete unsupported FTP entry '${child}'.`);
     }
-    await this.client.removeEmptyDir(remotePath);
+    try {
+      await this.client.removeEmptyDir(remotePath);
+    } catch (error) {
+      if ((error as { code?: number })?.code !== 550) throw error;
+      // Some servers report 550 even after removing the directory. Never retry a delete.
+      const parent = await this.list(posix.dirname(remotePath)).catch(() => undefined);
+      if (!parent || parent.some((entry) => entry.name === posix.basename(remotePath))) throw error;
+    }
   }
   trackProgress(handler?: (info: { type: ProgressType; bytes: number }) => void): void {
     this.client.trackProgress(handler ? (info) => handler({ type: info.type as ProgressType, bytes: info.bytes }) : undefined);

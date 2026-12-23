@@ -280,6 +280,8 @@ class ReadOnlyFtpServer {
           write('200 No operation');
           break;
         case 'QUIT':
+          // basic-ftp closes its socket immediately after QUIT without waiting for 221.
+          socket.once('error', (error) => { if (error.code !== 'ECONNRESET') throw error; });
           write('221 Goodbye');
           socket.end();
           disposePassive();

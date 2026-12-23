@@ -104,8 +104,7 @@ class LoopbackSftpServer {
     const getHandle = (handle) => handle?.length === 4 ? handles.get(handle.readUInt32BE()) : undefined;
     const fail = (reqid, error) => {
       const status = error?.code === 'EACCES' || error?.code === 'EPERM' ? STATUS_CODE.PERMISSION_DENIED
-        : error?.code === 'ENOENT' ? STATUS_CODE.NO_SUCH_FILE
-          : error?.code === 'EEXIST' ? STATUS_CODE.FILE_ALREADY_EXISTS : STATUS_CODE.FAILURE;
+        : error?.code === 'ENOENT' ? STATUS_CODE.NO_SUCH_FILE : STATUS_CODE.FAILURE;
       sftp.status(reqid, status, error?.message ?? 'Fixture operation failed');
     };
     const attrsFor = (stat, remotePath) => ({
