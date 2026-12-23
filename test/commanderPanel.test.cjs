@@ -19,8 +19,9 @@ let warningStarted;
 let openDocumentContent;
 let secretsGate;
 let secretsStarted;
-let folderPrompt;
-let folderPromptStarted;
+let nameAnswer;
+let nameStarted;
+let nativeInputCalls;
 let clipboardText;
 
 class FakeClient {
@@ -133,15 +134,11 @@ class FakeClient {
     const content = this.remoteFiles.get(remotePath);
     return (content === undefined ? 0 : Buffer.byteLength(content)) + this.sizeAdjustment;
   }
-  async removeDir(remotePath) {
-    this.operations.push(`removeDir:${remotePath}`);
+  async removeEmptyDir(remotePath) {
+    this.operations.push(`removeEmptyDir:${remotePath}`);
     if (deleteFailurePath === remotePath) throw new Error('simulated delete failure');
-    for (const candidate of [...this.remoteFiles.keys()]) {
-      if (candidate === remotePath || candidate.startsWith(`${remotePath}/`)) this.remoteFiles.delete(candidate);
-    }
-    for (const candidate of [...this.entries.keys()]) {
-      if (candidate === remotePath || candidate.startsWith(`${remotePath}/`)) this.entries.delete(candidate);
-    }
+    if (this.entries.get(remotePath)?.length) throw new Error('Directory is not empty');
+    this.entries.delete(remotePath);
     const parent = path.posix.dirname(remotePath);
     const name = path.posix.basename(remotePath);
     this.entries.set(parent, (this.entries.get(parent) ?? []).filter((entry) => entry.name !== name));
@@ -184,7 +181,7 @@ const vscodeMock = {
     activeTextEditor: undefined,
     createStatusBarItem() { return { show() {}, hide() {}, dispose() {} }; },
     onDidChangeActiveTextEditor() { return { dispose() {} }; },
-    async showInputBox() { folderPromptStarted?.(); return folderPrompt; },
+    async showInputBox() { nativeInputCalls++; },
     async showTextDocument(document) { return document; }
   },
   workspace: {
@@ -197,6 +194,13 @@ const vscodeMock = {
         : undefined;
     },
     fs: {
+      async rename(from, to, options) {
+        if (!options.overwrite) {
+          try { await fs.lstat(to.fsPath); throw new Error('Destination exists'); }
+          catch (error) { if (error.code !== 'ENOENT') throw error; }
+        }
+        await fs.rename(from.fsPath, to.fsPath);
+      },
       async delete(uri, options) {
         localDeleteCalls.push({ path: uri.fsPath, options });
         localDeleteStarted?.(uri.fsPath);
@@ -241,8 +245,9 @@ async function createPanel(t, initialState = {}) {
   warningStarted = undefined;
   secretsGate = undefined;
   secretsStarted = undefined;
-  folderPrompt = undefined;
-  folderPromptStarted = undefined;
+  nameAnswer = undefined;
+  nameStarted = undefined;
+  nativeInputCalls = 0;
   clipboardText = undefined;
   workspaceRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'bm-ftp-host-'));
   t.after(() => fs.rm(workspaceRoot, { recursive: true, force: true }));
@@ -259,6 +264,11 @@ async function createPanel(t, initialState = {}) {
       async postMessage(message) {
         messages.push(message);
         if (message.type === 'show-message') {
+          if (message.title === 'Rename' || message.title === 'New folder') {
+            nameStarted?.();
+            Promise.resolve(nameAnswer).then((name) => receive({ type: 'message-dialog-result', requestId: message.requestId, confirmed: name !== undefined, name }));
+            return true;
+          }
           if (message.severity === 'warning') {
             warningCalls.push([message.message, { modal: true }, message.confirmLabel]);
             warningStarted?.();
@@ -467,14 +477,84 @@ test('disposing while the folder prompt is open prevents folder creation', async
   let resolvePrompt;
   let markStarted;
   const started = new Promise((resolve) => { markStarted = resolve; });
-  folderPromptStarted = markStarted;
-  folderPrompt = new Promise((resolve) => { resolvePrompt = resolve; });
+  nameStarted = markStarted;
+  nameAnswer = new Promise((resolve) => { resolvePrompt = resolve; });
   host.send({ type: 'create-folder', pane: 'local' });
   await started;
   host.dispose();
   resolvePrompt('created-after-close');
   await new Promise((resolve) => setTimeout(resolve, 10));
   await assert.rejects(fs.access(path.join(workspaceRoot, 'created-after-close')), { code: 'ENOENT' });
+});
+
+test('new folder dialog creates a local folder and handles cancellation and invalid names', async (t) => {
+  const host = await createPanel(t);
+  for (const name of [undefined, '../escape', 'bad\nname', '']) {
+    nameAnswer = name;
+    await host.send({ type: 'create-folder', pane: 'local' });
+  }
+  assert.deepEqual(await fs.readdir(workspaceRoot), []);
+  const dialog = host.messages.find((message) => message.type === 'show-message' && message.title === 'New folder');
+  assert.equal(dialog.message, 'Folder name');
+  assert.equal(dialog.name, '');
+  assert.equal(dialog.hint, workspaceRoot);
+  assert.equal(dialog.confirmLabel, 'Create');
+  assert.equal(dialog.cancelLabel, 'Cancel');
+  assert.equal(nativeInputCalls, 0);
+  nameAnswer = 'created';
+  await host.send({ type: 'create-folder', pane: 'local' });
+  assert.equal((await fs.stat(path.join(workspaceRoot, 'created'))).isDirectory(), true);
+});
+
+test('rename handles local files and folders, invalid names, cancellation and conflicts', async (t) => {
+  const host = await createPanel(t);
+  const source = path.join(workspaceRoot, 'old.txt');
+  await fs.writeFile(source, 'original');
+  await fs.writeFile(path.join(workspaceRoot, 'taken'), 'keep');
+  for (const name of [undefined, 'old.txt', '../escape', 'bad\nname', 'taken']) {
+    nameAnswer = name;
+    await host.send({ type: 'rename', pane: 'local', path: source });
+    assert.equal(await fs.readFile(source, 'utf8'), 'original');
+  }
+  const dialog = host.messages.find((message) => message.type === 'show-message' && message.title === 'Rename');
+  assert.equal(dialog.name, 'old.txt');
+  assert.equal(dialog.confirmLabel, 'Rename');
+  assert.equal(dialog.cancelLabel, 'Cancel');
+  assert.equal(nativeInputCalls, 0);
+  nameAnswer = 'new.txt';
+  await host.send({ type: 'rename', pane: 'local', path: source });
+  assert.equal(await fs.readFile(path.join(workspaceRoot, 'new.txt'), 'utf8'), 'original');
+  assert.deepEqual(host.messages.at(-1), { type: 'renamed', pane: 'local', path: path.join(workspaceRoot, 'new.txt') });
+  await fs.mkdir(path.join(workspaceRoot, 'folder'));
+  nameAnswer = 'renamed-folder';
+  await host.send({ type: 'rename', pane: 'local', path: path.join(workspaceRoot, 'folder') });
+  assert.equal((await fs.stat(path.join(workspaceRoot, 'renamed-folder'))).isDirectory(), true);
+});
+
+test('rename handles remote files and rejects existing destinations and changed sessions', async (t) => {
+  const host = await createPanel(t);
+  host.client.entries.set('/', [{ name: 'old', size: 1, isFile: true, isDirectory: false }, { name: 'taken', size: 1, isFile: true, isDirectory: false }]);
+  host.client.remoteFiles.set('/old', 'a');
+  host.client.remoteFiles.set('/taken', 'b');
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  nameAnswer = 'taken';
+  await host.send({ type: 'rename', pane: 'remote', path: '/old' });
+  assert.equal(host.client.remoteFiles.get('/taken'), 'b');
+  let resolvePrompt, markStarted;
+  const started = new Promise((resolve) => { markStarted = resolve; });
+  nameStarted = markStarted;
+  nameAnswer = new Promise((resolve) => { resolvePrompt = resolve; });
+  const pending = host.send({ type: 'rename', pane: 'remote', path: '/old' });
+  await started;
+  host.instance.connectionRevision++;
+  resolvePrompt('new');
+  await pending;
+  assert.equal(host.client.remoteFiles.get('/old'), 'a');
+  nameStarted = undefined;
+  nameAnswer = 'new';
+  await host.send({ type: 'rename', pane: 'remote', path: '/old' });
+  assert.equal(host.client.remoteFiles.get('/new'), 'a');
+  assert.deepEqual(host.messages.at(-1), { type: 'renamed', pane: 'remote', path: '/new' });
 });
 
 test('remote view fetches read-only content without deadlocking the serialized host', async (t) => {
@@ -963,6 +1043,90 @@ test('host MCP access enforces granted-root, session, sensitive-file, binary, an
 
   host.instance.revokeAgentAccess();
   await assert.rejects(request('list_directory', { sessionId, path: '/' }), /revoked/i);
+});
+
+test('agent rename confirms local changes and rejects unsafe requests', async (t) => {
+  const host = await createPanel(t);
+  const root = await fs.realpath(workspaceRoot);
+  await fs.mkdir(path.join(root, 'nested'));
+  const source = path.join(root, 'nested', 'old.txt');
+  await fs.writeFile(source, 'content');
+  await fs.writeFile(path.join(root, 'nested', 'taken.txt'), 'keep');
+  await fs.writeFile(path.join(root, 'nested', '.env'), 'secret');
+  await fs.symlink(source, path.join(root, 'nested', 'link'));
+  host.instance.agentBridge = { dispose() {} };
+  host.instance.agentSessionId = 'rename-test';
+  host.instance.localAgentRoot = root;
+  host.instance.localAgentGrantId = 'grant';
+  const session = await host.instance.handleAgentRequest({ method: 'get_session', params: {} });
+  assert.ok(session.capabilities.includes('rename'));
+  let confirmed = true;
+  const dialogs = [];
+  host.instance.showMessageDialog = async (options) => { dialogs.push(options); return confirmed; };
+  const rename = (file, newName, sessionId = 'rename-test') => host.instance.handleAgentRequest({ method: 'rename', params: { sessionId, pane: 'local', path: file, newName } });
+
+  await assert.rejects(rename(path.join(root, '..', 'outside'), 'new'));
+  await assert.rejects(rename(source, '../escape'));
+  await assert.rejects(rename(path.join(root, 'nested', 'link'), 'new'));
+  await assert.rejects(rename(path.join(root, 'nested', '.env'), 'new'));
+  await assert.rejects(rename(source, '.env'));
+  await assert.rejects(rename(source, 'taken.txt'));
+  assert.equal(await fs.readFile(path.join(root, 'nested', 'taken.txt'), 'utf8'), 'keep');
+  confirmed = false;
+  await assert.rejects(rename(source, 'new.txt'));
+  assert.equal(await fs.readFile(source, 'utf8'), 'content');
+  confirmed = true;
+  const result = await rename(source, 'new.txt');
+  assert.deepEqual(result, { pane: 'local', path: path.join(root, 'nested', 'new.txt') });
+  assert.equal(await fs.readFile(result.path, 'utf8'), 'content');
+  assert.ok(dialogs.length >= 2);
+  let release, started;
+  const promptStarted = new Promise((resolve) => { started = resolve; });
+  host.instance.showMessageDialog = () => { started(); return new Promise((resolve) => { release = resolve; }); };
+  const pending = rename(result.path, 'again.txt');
+  await promptStarted;
+  host.instance.revokeAgentAccess();
+  release(true);
+  await assert.rejects(pending);
+  assert.equal(await fs.readFile(result.path, 'utf8'), 'content');
+});
+
+test('agent rename confines remote changes to the granted root and requires confirmation', async (t) => {
+  const host = await createPanel(t);
+  host.client.entries.set('/', [{ name: 'safe', size: 0, isFile: false, isDirectory: true }]);
+  host.client.entries.set('/safe', [
+    { name: 'old.txt', size: 4, isFile: true, isDirectory: false },
+    { name: 'taken.txt', size: 4, isFile: true, isDirectory: false },
+    { name: '.env', size: 6, isFile: true, isDirectory: false },
+    { name: 'link', size: 0, isFile: true, isDirectory: false, isSymbolicLink: true }
+  ]);
+  host.client.remoteFiles.set('/safe/old.txt', 'text');
+  host.client.remoteFiles.set('/safe/taken.txt', 'keep');
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  CommanderPanel.current = host.instance;
+  const sessionId = host.instance.agentSessionId;
+  await host.instance.grantAgentAccess('/safe', await fs.realpath(workspaceRoot), sessionId);
+  let confirmed = true;
+  let dialogs = 0;
+  host.instance.showMessageDialog = async () => { dialogs++; return confirmed; };
+  const rename = (file, newName) => host.instance.handleAgentRequest({ method: 'rename', params: { sessionId, pane: 'remote', path: file, newName } });
+  await assert.rejects(rename('/../outside', 'new'));
+  await assert.rejects(rename('/old.txt', '../escape'));
+  await assert.rejects(rename('/link', 'new'));
+  await assert.rejects(rename('/.env', 'new'));
+  await assert.rejects(rename('/old.txt', '.env'));
+  await assert.rejects(rename('/old.txt', 'taken.txt'));
+  assert.equal(host.client.remoteFiles.get('/safe/taken.txt'), 'keep');
+  confirmed = false;
+  await assert.rejects(rename('/old.txt', 'new.txt'));
+  assert.equal(host.client.remoteFiles.get('/safe/old.txt'), 'text');
+  confirmed = true;
+  const result = await rename('/old.txt', 'new.txt');
+  assert.deepEqual(result, { pane: 'remote', path: '/new.txt' });
+  assert.equal(host.client.remoteFiles.get('/safe/new.txt'), 'text');
+  assert.ok(dialogs >= 2);
+  host.instance.remoteAccessGranted = false;
+  await assert.rejects(rename('/new.txt', 'again.txt'));
 });
 
 test('granting MCP access opens the panel if none is open', async (t) => {
@@ -1500,11 +1664,65 @@ test('FTP deletion confirms and removes files and folders recursively', async (t
   await host.send({ type: 'delete', pane: 'remote', paths: ['/notes.txt', '/folder'] });
 
   assert.ok(host.client.operations.includes('remove:/notes.txt'));
-  assert.ok(host.client.operations.includes('removeDir:/folder'));
+  assert.ok(host.client.operations.includes('removeEmptyDir:/folder'));
   assert.equal(host.client.remoteFiles.has('/notes.txt'), false);
   assert.equal(host.client.remoteFiles.has('/folder/nested.txt'), false);
   assert.match(host.warningCalls[0][0], /FTP folders and all their contents will be permanently deleted/);
   assert.ok(host.messages.some((message) => message.transfer === 'Deleted 2 items from FTP folder.'));
+});
+
+test('FTP deletion reports an error when the server leaves the folder in place', async (t) => {
+  const host = await createPanel(t);
+  host.client.entries.set('/', [{ name: 'folder', isDirectory: true }]);
+  host.client.entries.set('/folder', []);
+  nextWarning = 'Delete';
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  host.client.removeEmptyDir = async (target) => { host.client.operations.push(`removeEmptyDir:${target}`); };
+
+  await host.send({ type: 'delete', pane: 'remote', paths: ['/folder'] });
+
+  assert.ok(host.messages.some((message) => message.type === 'error' && message.operation === 'delete'));
+  assert.ok(!host.messages.some((message) => /^Deleted /.test(message.transfer ?? '')));
+  assert.equal(host.client.operations.filter((operation) => operation === 'removeEmptyDir:/folder').length, 1);
+  assert.ok(host.client.entries.get('/').some((entry) => entry.name === 'folder'));
+});
+
+test('FTP deletion reports an error when verification of the parent listing fails', async (t) => {
+  const host = await createPanel(t);
+  host.client.entries.set('/', [{ name: 'folder', isDirectory: true }]);
+  host.client.entries.set('/folder', []);
+  nextWarning = 'Delete';
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  const list = host.client.list.bind(host.client);
+  const removeEmptyDir = host.client.removeEmptyDir.bind(host.client);
+  let removed = false;
+  host.client.removeEmptyDir = async (target) => { await removeEmptyDir(target); removed = true; };
+  host.client.list = async (directory) => {
+    if (removed && directory === '/') throw new Error('simulated verification failure');
+    return list(directory);
+  };
+
+  await host.send({ type: 'delete', pane: 'remote', paths: ['/folder'] });
+
+  assert.ok(host.messages.some((message) => message.type === 'error' && message.operation === 'delete'));
+  assert.ok(!host.messages.some((message) => /^Deleted /.test(message.transfer ?? '')));
+  assert.equal(host.client.operations.filter((operation) => operation === 'removeEmptyDir:/folder').length, 1);
+});
+
+test('FTP folder deletion rejects unsafe children and never follows nested links', async (t) => {
+  const host = await createPanel(t);
+  host.client.entries.set('/', [{ name: 'folder', isDirectory: true }]);
+  host.client.entries.set('/folder', [{ name: '../keep.txt', isFile: true }]);
+  host.client.remoteFiles.set('/keep.txt', 'safe');
+  nextWarning = 'Delete';
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  await host.send({ type: 'delete', pane: 'remote', paths: ['/folder'] });
+  assert.ok(host.messages.some((message) => message.operation === 'delete' && /invalid name/.test(message.error)));
+  assert.equal(host.client.remoteFiles.get('/keep.txt'), 'safe');
+  host.client.entries.set('/folder', [{ name: 'link', isDirectory: true, isSymbolicLink: true }]);
+  await host.send({ type: 'delete', pane: 'remote', paths: ['/folder'] });
+  assert.ok(host.client.operations.includes('remove:/folder/link'));
+  assert.ok(!host.client.operations.includes('list:/folder/link'));
 });
 
 test('FTP directory symlinks use file removal instead of recursive directory deletion', async (t) => {
@@ -1518,7 +1736,7 @@ test('FTP directory symlinks use file removal instead of recursive directory del
   await host.send({ type: 'delete', pane: 'remote', paths: ['/link'] });
 
   assert.ok(host.client.operations.includes('remove:/link'));
-  assert.equal(host.client.operations.includes('removeDir:/link'), false);
+  assert.equal(host.client.operations.includes('removeEmptyDir:/link'), false);
 });
 
 test('FTP deletion rejects disconnected, root, stale, and outside selections', async (t) => {

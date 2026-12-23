@@ -3,6 +3,7 @@
   <div class="function-actions">
     <button type="button" class="copy-action" (click)="viewRequested.emit()" [disabled]="!canView">View</button>
     <button type="button" class="copy-action" (click)="copyRequested.emit()" [disabled]="!canCopy">Copy</button>
+    <button type="button" class="copy-action" title="Rename (F2)" (click)="renameRequested.emit()" [disabled]="!canRename">Rename</button>
     <button type="button" class="copy-action" (click)="createFolderRequested.emit()" [disabled]="!canCreateFolder">Mkdir</button>
     <button type="button" class="copy-action delete-action" (click)="deleteRequested.emit()" [disabled]="!canDelete">Delete</button>
   </div>

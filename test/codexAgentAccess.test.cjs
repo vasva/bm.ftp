@@ -85,7 +85,7 @@ test('installed Codex launcher starts the server using its installed registry he
     throw new Error(`${error instanceof Error ? error.message : String(error)}${serverStderr ? `; stderr: ${serverStderr}` : ''}`);
   }
   const { tools } = await client.listTools();
-  assert.deepEqual(tools.map((tool) => tool.name).sort(), ['cancel_copy', 'copy_to_local', 'download_to_local', 'find_local_directories', 'get_copy_status', 'get_local_pane', 'get_session', 'list_directory', 'list_local_directory', 'list_remote_directory', 'navigate_local', 'read_file', 'read_local_file', 'search_files', 'search_local_text_and_select', 'select_local_files', 'select_remote_files']);
+  assert.deepEqual(tools.map((tool) => tool.name).sort(), ['cancel_copy', 'copy_to_local', 'download_to_local', 'find_local_directories', 'get_copy_status', 'get_local_pane', 'get_session', 'list_directory', 'list_local_directory', 'list_remote_directory', 'navigate_local', 'read_file', 'read_local_file', 'rename', 'search_files', 'search_local_text_and_select', 'select_local_files', 'select_remote_files']);
 });
 
 test('Codex integration remains opted out until its launcher has been explicitly installed', async (t) => {

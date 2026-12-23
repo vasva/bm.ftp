@@ -5,11 +5,17 @@
     aria-labelledby="message-title" aria-describedby="message-content" tabindex="-1"
     (keydown)="handleKeydown($event)">
     <span class="material-symbols-outlined message-icon" aria-hidden="true">
-      {{ severity === 'warning' ? 'warning_amber' : severity === 'error' ? 'error' : 'info' }}
+      {{ originalName === '' ? 'create_new_folder' : originalName !== undefined ? 'edit' : severity === 'warning' ? 'warning_amber' : severity === 'error' ? 'error' : 'info' }}
     </span>
     <h2 id="message-title">{{ title }}</h2>
     <div id="message-content" class="message-content">
-      <p>{{ message }}</p>
+      @if (originalName !== undefined) {
+        <label for="name-input">{{ message }}</label>
+        <input #nameInput id="name-input" type="text" autocomplete="off" spellcheck="false"
+          [value]="newName" (input)="newName = nameInput.value" />
+      } @else {
+        <p>{{ message }}</p>
+      }
       @if (hint) { <p class="message-hint">{{ hint }}</p> }
     </div>
     @if (tableRows.length) {
@@ -28,7 +34,7 @@
       @if (cancelLabel) {
         <button #cancelButton type="button" class="secondary" (click)="cancelled.emit()">{{ cancelLabel }}</button>
       }
-      <button #confirmButton type="button" [class.danger]="confirmTone === 'danger'" (click)="confirmed.emit()">{{ confirmLabel }}</button>
+      <button #confirmButton type="button" [class.name-action]="originalName !== undefined" [class.danger]="confirmTone === 'danger'" [disabled]="!canConfirm" (click)="confirm()">{{ confirmLabel }}</button>
     </div>
   </section>
 </div>

@@ -10,7 +10,8 @@ const { LoopbackSftpServer } = require('./sftp/loopback-server.cjs');
 let activePanel;
 let provider;
 let trustPrompts = [];
-let folderAnswer;
+let nameAnswer;
+let nativeInputCalls;
 let warningAnswers = [];
 let warningPrompts = [];
 let warningStarted;
@@ -29,7 +30,7 @@ const vscodeMock = {
     createStatusBarItem() { return { show() {}, hide() {}, dispose() {}, text: '', tooltip: '' }; },
     onDidChangeActiveTextEditor() { return { dispose() {} }; },
     createWebviewPanel() { return activePanel; },
-    async showInputBox() { const answer = folderAnswer; folderAnswer = undefined; return answer; },
+    async showInputBox() { nativeInputCalls++; return undefined; },
     async showTextDocument(document) { return document; },
     async openTextDocument(uri) { return uri; },
   },
@@ -73,6 +74,10 @@ async function createHost(t, server) {
         this.messages.push(message);
         for (const listener of [...this.messageListeners]) listener(message);
         if (message.type === 'show-message') {
+          if ((message.title === 'Rename' || message.title === 'New folder')) {
+            Promise.resolve(nameAnswer).then((name) => this.receive({ type: 'message-dialog-result', requestId: message.requestId, confirmed: name !== undefined, name }));
+            return true;
+          }
           if (message.severity === 'warning') warningPrompts.push([message.message, { modal: true }, message.confirmLabel]);
           warningStarted?.();
           const answer = warningAnswers[warningPrompts.length - 1];
@@ -101,7 +106,8 @@ async function createHost(t, server) {
   warningPrompts = [];
   warningStarted = undefined;
   trustPrompts = [];
-  folderAnswer = undefined;
+  nameAnswer = undefined;
+  nativeInputCalls = 0;
   clipboardText = undefined;
   const readonly = CommanderPanel.registerReadonlyDocuments();
   CommanderPanel.close();
@@ -188,7 +194,7 @@ test('real SFTP host rejects an untrusted key before auth, then browses home, vi
   await host.navigate('remote', '/home/tester/remote-tree/nested');
   await host.openFile('remote', '/home/tester/remote-tree/nested/data.bin');
   await host.navigate('remote', '/home/tester');
-  folderAnswer = 'created';
+  nameAnswer = 'created';
   await host.createFolder('remote');
   assert.equal((await fs.stat(server.diskPath('/home/tester/created'))).isDirectory(), true);
 
@@ -243,6 +249,25 @@ test('real SFTP host rejects an untrusted key before auth, then browses home, vi
   assert.equal(host.connected, false);
 });
 
+test('SFTP rename keeps the contents of a remote folder', async (t) => {
+  const server = await startFixture(t);
+  const { host } = await createHost(t, server);
+  warningAnswers.push('Trust key and connect');
+  await host.connect(profile(server), server.password);
+  const source = '/home/tester/old-folder';
+  await fs.mkdir(server.diskPath(source));
+  await fs.writeFile(server.diskPath(source + '/file.txt'), 'original');
+  nameAnswer = 'new-folder';
+  await host.renameEntry('remote', source);
+  const dialog = activePanel.webview.messages.find((message) => message.type === 'show-message' && (message.title === 'Rename' || message.title === 'New folder'));
+  assert.equal(dialog.name, 'old-folder');
+  assert.equal(dialog.confirmLabel, 'Rename');
+  assert.equal(dialog.cancelLabel, 'Cancel');
+  assert.equal(nativeInputCalls, 0);
+  await assert.rejects(fs.stat(server.diskPath(source)), { code: 'ENOENT' });
+  assert.equal(await fs.readFile(server.diskPath('/home/tester/new-folder/file.txt'), 'utf8'), 'original');
+});
+
 test('SFTP mkdir denial is recoverable and replacement cancellation/acceptance preserves exact bytes and staging cleanup', async (t) => {
   const server = await startFixture(t);
   const { host, workspaceRoot, secrets } = await createHost(t, server);
@@ -250,7 +275,7 @@ test('SFTP mkdir denial is recoverable and replacement cancellation/acceptance p
   await host.connect(profile(server), server.password);
   const deniedPath = '/home/tester/denied';
   server.failMkdir.add(deniedPath);
-  folderAnswer = 'denied';
+  nameAnswer = 'denied';
   await assert.rejects(host.createFolder('remote'));
   assert.equal(host.connected, true, 'a permission denial is not a dropped SSH session');
   assert.equal((await fs.readdir(server.diskPath('/home/tester'))).includes('denied'), false);
