@@ -282,8 +282,13 @@ test('FTP mkdir creates the requested directory and a denied mkdir reports an er
   host.setNameResponse('created');
   await host.send({ type: 'create-folder', pane: 'remote' });
   assert.equal(server.directories.has('/created'), true);
-  assert.ok(server.commands.some(({ command, argument }) => command === 'MKD' && argument === 'created'));
+  assert.ok(server.commands.some(({ command, argument }) => command === 'MKD' && argument === '/created'));
   assert.ok(host.messages.some((message) => message.transfer === 'Created folder created.'));
+
+  const before = host.messages.length;
+  await host.send({ type: 'create-folder', pane: 'remote' });
+  assert.ok(host.messages.slice(before).some((message) => message.operation === 'create-folder' && /already exists/i.test(message.error)));
+  assert.ok(!host.messages.slice(before).some((message) => message.transfer === 'Created folder created.'));
 
   host.setNameResponse('denied');
   await host.send({ type: 'create-folder', pane: 'remote' });

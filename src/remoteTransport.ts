@@ -16,6 +16,7 @@ export interface RemoteTransport {
   connect(profile: ConnectionProfile, password: string): Promise<string>;
   close(): void;
   list(directory: string): Promise<RemoteEntry[]>;
+  createDir(directory: string): Promise<void>;
   ensureDir(directory: string, restoreDirectory?: string): Promise<void>;
   uploadFrom(localPath: string, remotePath: string): Promise<void>;
   downloadTo(destination: string | NodeJS.WritableStream, remotePath: string): Promise<void>;

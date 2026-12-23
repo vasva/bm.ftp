@@ -36,17 +36,17 @@
     </div>
   }
   <form class="connection" (submit)="$event.preventDefault(); connected ? disconnectRequested.emit() : connectRequested.emit()">
-    <input aria-label="Server" placeholder="files.example.com" [value]="profile.host" (input)="updateProfile('host', $event)" [disabled]="connected" />
-    <input aria-label="Port" class="port" type="number" min="1" max="65535" [value]="profile.port" (input)="updateProfile('port', $event)" [disabled]="connected" />
-    <input aria-label="Username" placeholder="Username" [value]="profile.username" (input)="updateProfile('username', $event)" [disabled]="connected" />
-    <input aria-label="Password" type="password" placeholder="Password" [value]="password" (input)="passwordChange.emit($any($event.target).value)" [disabled]="connected" />
+    <input aria-label="Server" placeholder="files.example.com" [value]="profile.host" (input)="updateProfile('host', $event)" [disabled]="connected || connecting" />
+    <input aria-label="Port" class="port" type="number" min="1" max="65535" [value]="profile.port" (input)="updateProfile('port', $event)" [disabled]="connected || connecting" />
+    <input aria-label="Username" placeholder="Username" [value]="profile.username" (input)="updateProfile('username', $event)" [disabled]="connected || connecting" />
+    <input aria-label="Password" type="password" placeholder="Password" [value]="password" (input)="passwordChange.emit($any($event.target).value)" [disabled]="connected || connecting" />
     <div class="protocol-picker" (click)="$event.stopPropagation()">
       <button type="button" class="protocol-trigger" aria-label="Connection protocol" aria-haspopup="true"
-        [attr.aria-expanded]="protocolMenuOpen && !connected" (click)="toggleProtocolMenu()" [disabled]="connected">
+        [attr.aria-expanded]="protocolMenuOpen && !connected && !connecting" (click)="toggleProtocolMenu()" [disabled]="connected || connecting">
         <span>{{ profile.protocol === 'sftp' ? 'SFTP (SSH)' : profile.protocol.toUpperCase() }}</span>
         <span class="material-symbols-outlined saved-chevron" aria-hidden="true">expand_more</span>
       </button>
-      @if (protocolMenuOpen && !connected) {
+      @if (protocolMenuOpen && !connected && !connecting) {
         <section class="protocol-menu" aria-label="Connection protocol choices">
           <h2>Connection protocol</h2>
           <button type="button" class="protocol-choice" [class.selected]="profile.protocol === 'ftps'"

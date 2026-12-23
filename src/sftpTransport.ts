@@ -4,6 +4,7 @@ import { createReadStream, createWriteStream } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import * as posix from 'node:path/posix';
 import type { ConnectionProfile } from './core';
+import { isSafeRemoteName } from './mcpPolicy';
 import type { ProgressType, RemoteEntry, RemoteTransport } from './remoteTransport';
 import { commitHostKey, stageHostKey, type SecretStore } from './sftpHostKeys';
 
@@ -105,6 +106,9 @@ export class SftpTransport implements RemoteTransport {
     return entries.map(({ filename, attrs }) => ({ name: filename, size: attrs.size ?? 0, isFile: attrs.isFile(), isDirectory: attrs.isDirectory(), isSymbolicLink: attrs.isSymbolicLink(), modifiedAt: attrs.mtime === undefined ? undefined : new Date(attrs.mtime * 1000) }));
   }
 
+  async createDir(directory: string): Promise<void> {
+    await asPromise<void>((callback) => this.requireSftp().mkdir(directory, callback));
+  }
   async ensureDir(directory: string): Promise<void> {
     const sftp = this.requireSftp();
     const target = normalizeAbsolute(directory);
@@ -144,8 +148,13 @@ export class SftpTransport implements RemoteTransport {
   async checkHealth(): Promise<void> { if (this.closed) throw new Error('SSH connection is closed.'); }
 
   async removeDir(remotePath: string): Promise<void> {
-    const directory = normalizeAbsolute(remotePath);
+    if (!remotePath.startsWith('/') || remotePath.split('/').slice(1).some((part) => !part || !isSafeRemoteName(part))) {
+      throw new Error('Choose a valid SFTP folder below the server root.');
+    }
+    const directory = remotePath;
     for (const entry of await this.list(directory)) {
+      if (entry.name === '.' || entry.name === '..') continue;
+      if (!entry.name || !isSafeRemoteName(entry.name)) throw new Error('The SFTP listing contains an invalid name.');
       const child = posix.join(directory, entry.name);
       if (entry.isSymbolicLink) await this.remove(child);
       else if (entry.isDirectory) await this.removeDir(child);

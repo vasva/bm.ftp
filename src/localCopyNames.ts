@@ -16,7 +16,7 @@ export async function planLocalCopyNames(root: string, items: LocalCopyName[], o
     group.push(item);
     groups.set(parent, group);
   }
-  const parents = [...groups.keys()].sort((a, b) => a.split('/').length - b.split('/').length || a.localeCompare(b));
+  const parents = [...groups.keys()].sort((a, b) => (a === '.' ? 0 : a.split('/').length) - (b === '.' ? 0 : b.split('/').length) || a.localeCompare(b));
   for (const parent of parents) {
     check?.();
     const mappedParent = parent === '.' ? '' : result.get(parent);

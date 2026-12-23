@@ -5,6 +5,9 @@ docs/**
 doc/**
 **/*.node
 test/**
+test-results/**
+out/playwright-results/**
+node_modules/ssh2/test/**
 src/**
 webview/src/**
 webview/**

@@ -1,7 +1,8 @@
 import * as vscode from 'vscode';
+import { refreshConfiguredCodexRuntime } from './codexAgentAccess';
 import { CommanderPanel } from './commanderPanel';
 
-export function activate(context: vscode.ExtensionContext): void {
+export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const command = vscode.commands.registerCommand('bmFtp.open', () => {
     CommanderPanel.createOrShow(context);
   });
@@ -38,6 +39,11 @@ export function activate(context: vscode.ExtensionContext): void {
   });
 
   context.subscriptions.push(command, enableAgentAccess, revokeAgentAccess, copyCodexConfiguration, statusBarItem, agentProvider, CommanderPanel.registerReadonlyDocuments());
+  try {
+    await refreshConfiguredCodexRuntime(context.globalStorageUri.fsPath, context.extensionPath);
+  } catch (error) {
+    void vscode.window.showWarningMessage(`Could not update the bm.ftp Codex MCP configuration: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 export function deactivate(): void {

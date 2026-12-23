@@ -109,8 +109,9 @@ export class AppComponent implements OnInit, OnDestroy {
       return;
     }
     if (!editableTarget) {
-      if (event.key === 'F2' && !event.repeat && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+      if (event.key === 'F6' && this.canRename(this.activePane) && !event.repeat && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
         event.preventDefault();
+        event.stopImmediatePropagation();
         this.renameSelected();
         return;
       }
@@ -148,6 +149,10 @@ export class AppComponent implements OnInit, OnDestroy {
   agentRemoteAccess = false;
   agentAccessPending = false;
   busy = false;
+  connecting = false;
+  private hasAttemptedConnection = false;
+  private initialProfileReceived = false;
+  private profileEdited = false;
   status = 'Choose a server to connect.';
   error = '';
   messageDialog: MessageDialogState | null = null;
@@ -190,13 +195,15 @@ export class AppComponent implements OnInit, OnDestroy {
   updateProfile(profile: ConnectionProfile): void {
     const changed = profile.host !== this.profile.host || profile.port !== this.profile.port
       || profile.username !== this.profile.username || profile.protocol !== this.profile.protocol;
-    if (changed && this.savedProfiles.some((saved) => sameConnectionProfile(saved, this.profile))) this.password = '';
+    if (changed && (this.hasAttemptedConnection || this.profile.host !== profile.host || this.savedProfiles.some((saved) => sameConnectionProfile(saved, this.profile)))) this.password = '';
+    if (changed) this.profileEdited = true;
     this.profile = profile;
   }
 
   selectSavedProfile(profile: ConnectionProfile): void {
     this.profile = profile;
     this.password = '';
+    this.profileEdited = true;
   }
 
   forgetSavedProfile(profile: ConnectionProfile): void {
@@ -212,6 +219,7 @@ export class AppComponent implements OnInit, OnDestroy {
     if (!profile || this.forgetRequestPending) return;
     this.forgetConfirmationProfile = null;
     this.forgetRequestPending = true;
+    if (sameConnectionProfile(profile, this.profile)) this.password = '';
     this.bridge.postMessage({ type: 'forget-connection', profile });
   }
 
@@ -231,8 +239,11 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   connect(): void {
+    if (this.connecting) return;
     this.error = '';
     this.busy = true;
+    this.connecting = true;
+    this.hasAttemptedConnection = true;
     this.remoteLoading = true;
     this.status = 'Connecting…';
     this.bridge.postMessage({ type: 'connect', profile: this.profile, password: this.password });
@@ -362,7 +373,7 @@ export class AppComponent implements OnInit, OnDestroy {
       const pane = message.pane ?? 'local';
       const currentPath = pane === 'local' ? this.localPath : this.remotePath;
       const loading = pane === 'local' ? this.localLoading : this.remoteLoading;
-      if (!message.requestId || !message.expiresAt || Date.now() > message.expiresAt || currentPath !== message.expectedPath || loading) {
+      if (!message.requestId || !message.expiresAt || Date.now() > message.expiresAt || currentPath !== message.expectedPath || loading || (message.action === 'navigate' && (this.busy || this.connecting || this.modalOpen))) {
         response.error = `The ${pane} pane changed or the request expired.`;
       } else if (pane === 'local' && message.action === 'navigate' && message.path && message.entries) {
         this.localPath = message.path;
@@ -417,15 +428,19 @@ export class AppComponent implements OnInit, OnDestroy {
         this.setSelection(pane, [path], path);
       }
     }
-    if (message.profile) {
-      this.profile = {
+    if (message.profile && (message.connected === true || (!this.initialProfileReceived && !this.profileEdited))) {
+      const profile = {
         host: message.profile.host ?? this.profile.host,
         port: message.profile.port ?? this.profile.port,
         username: message.profile.username ?? this.profile.username,
         protocol: message.profile.protocol ?? this.profile.protocol
       };
+      if (!sameConnectionProfile(profile, this.profile)) this.password = '';
+      this.profile = profile;
     }
+    if (message.type === 'data' && message.localPath !== undefined && message.remotePath !== undefined) this.initialProfileReceived = true;
     if (message.connected !== undefined) this.connected = message.connected;
+    if (message.connected === true || (message.error && message.operation === 'connect')) this.connecting = false;
     if (message.type === 'show-message') {
       this.enqueueMessageDialog({
         name: message.name,

@@ -15,6 +15,7 @@ export class ConnectionBarComponent {
   protocolMenuOpen = false;
   @Input() profile: ConnectionProfile = { host: '', port: 21, username: '', protocol: 'ftps' };
   @Input() password = '';
+  @Input() connecting = false;
   @Input() connected = false;
   @Input() busy = false;
   @Input() logoUrl = '';
@@ -33,8 +34,8 @@ export class ConnectionBarComponent {
 
   get agentAccessLabel(): string {
     if (!this.agentAccessActive) return 'MCP access disabled — click to grant';
-    if (this.agentRemoteAccess) return this.connected ? 'MCP local and FTP access authorized — click to revoke' : 'MCP local and FTP access authorized; FTP disconnected — click to revoke';
-    return this.connected ? 'MCP local access enabled — click to grant FTP access' : 'MCP local access enabled — click to revoke';
+    if (this.agentRemoteAccess) return this.connected ? 'MCP local and remote server access authorized — click to revoke' : 'MCP local and remote server access authorized; server disconnected — click to revoke';
+    return this.connected ? 'MCP local access enabled — click to grant remote server access' : 'MCP local access enabled — click to revoke';
   }
 
   get selectedSavedIndex(): string {

@@ -280,6 +280,8 @@ async function createPanel(t, initialState = {}) {
         return true;
       }
     },
+    visible: true,
+    onDidChangeViewState(listener) { this.viewChanged = listener; return { dispose() {} }; },
     onDidDispose(listener) { dispose = listener; return { dispose() {} }; },
     reveal() {}
   };
@@ -720,7 +722,7 @@ test('agent downloads require approval, preserve existing files, and return cano
   assert.equal((await request(['/folder'])).cancelled, true);
   assert.equal(host.client.operations.some((operation) => operation.startsWith('download:')), false);
   await assert.rejects(request(['/folder'], path.dirname(root)), /outside the granted local root/i);
-  await assert.rejects(request(['/../folder']), /outside the granted FTP root/i);
+  await assert.rejects(request(['/../folder']), /outside the granted remote root/i);
   const outsideLink = path.join(root, 'link');
   await fs.symlink(os.tmpdir(), outsideLink, 'dir');
   await assert.rejects(request(['/folder'], outsideLink), /symbolic link/i);
@@ -1035,7 +1037,7 @@ test('host MCP access enforces granted-root, session, sensitive-file, binary, an
   const listing = await request('list_directory', { sessionId, path: '/' });
   assert.deepEqual(listing.entries.map((entry) => entry.path), ['/.env', '/bad-encoding.txt', '/binary.bin', '/notes.txt']);
   assert.equal((await request('read_file', { sessionId, path: '/notes.txt' })).text, 'text');
-  await assert.rejects(request('list_directory', { sessionId, path: '/../private' }), /outside the granted FTP root/i);
+  await assert.rejects(request('list_directory', { sessionId, path: '/../private' }), /outside the granted remote root/i);
   await assert.rejects(request('list_directory', { sessionId: 'stale-session', path: '/' }), /session changed/i);
   await assert.rejects(request('read_file', { sessionId, path: '/.env' }), /blocked/i);
   await assert.rejects(request('read_file', { sessionId, path: '/binary.bin' }), /binary files/i);
@@ -1165,7 +1167,7 @@ test('offline MCP grant authorizes both roots and FTP works after connecting', a
   assert.equal(session.capabilities.includes('list_directory'), true);
   assert.equal(host.messages.some((message) => message.type === 'show-message' && message.title === 'Agent access granted'), false);
   assert.equal(host.messages.filter((message) => message.type === 'agent-access').at(-1).agentAccessActive, true);
-  assert.match(host.warningCalls.at(-1)[0], /FTP root '\/' on any server connected later/);
+  assert.match(host.warningCalls.at(-1)[0], /remote root '\/' on any server connected later/);
   assert.ok((await request('list_local_directory')).entries.some((entry) => entry.name === 'local.txt'));
   assert.equal((await request('read_local_file', { path: path.join(host.instance.localPath, 'local.txt') })).text, 'local text');
   await assert.rejects(request('list_directory', { path: '/' }), /disconnected/i);
@@ -1365,8 +1367,8 @@ test('remote MCP listing and basename selection respect root, entry type and UI 
     { name: 'plain', path: '/pane/plain', type: 'file' },
     { name: 'report.txt', path: '/pane/report.txt', type: 'file' }
   ]);
-  await assert.rejects(request('list_remote_directory', { path: '/../private' }), /outside the granted FTP root/i);
-  await assert.rejects(request('select_remote_files', { path: '/../private', nameContains: '.' }), /outside the granted FTP root/i);
+  await assert.rejects(request('list_remote_directory', { path: '/../private' }), /outside the granted remote root/i);
+  await assert.rejects(request('select_remote_files', { path: '/../private', nameContains: '.' }), /outside the granted remote root/i);
   await assert.rejects(request('select_remote_files', { path: '/other', nameContains: '.' }), /current remote folder/i);
   await assert.rejects(request('select_remote_files', { names: ['../report.txt'] }), /basenames/i);
   const select = async (params, keep = () => true, beforeAck = () => {}) => {
@@ -1396,7 +1398,7 @@ test('remote MCP listing and basename selection respect root, entry type and UI 
   assert.equal(exact.result.count, 1);
   assert.deepEqual(exact.result.unmatchedNames, ['report.txt']);
   await assert.rejects(select({ nameContains: '.' }, () => true, () => { host.instance.remoteRevision++; }), /remote pane changed/i);
-  await assert.rejects(select({ nameContains: '.' }, () => true, () => { host.instance.connectionRevision++; }), /FTP connection changed/i);
+  await assert.rejects(select({ nameContains: '.' }, () => true, () => { host.instance.connectionRevision++; }), /remote connection changed/i);
   assert.equal(host.client.operations.some((operation) => operation.startsWith('download:')), false);
 });
 
@@ -1413,7 +1415,7 @@ test('remote MCP rejects an in-flight listing when the FTP connection changes', 
   assert.equal(host.client.activeLists, 1);
   host.instance.connectionRevision++;
   release();
-  await assert.rejects(pending, /FTP connection changed/i);
+  await assert.rejects(pending, /remote connection changed/i);
 });
 
 test('copy preparation reports phases and closes before transfer', async (t) => {
@@ -1667,8 +1669,8 @@ test('FTP deletion confirms and removes files and folders recursively', async (t
   assert.ok(host.client.operations.includes('removeEmptyDir:/folder'));
   assert.equal(host.client.remoteFiles.has('/notes.txt'), false);
   assert.equal(host.client.remoteFiles.has('/folder/nested.txt'), false);
-  assert.match(host.warningCalls[0][0], /FTP folders and all their contents will be permanently deleted/);
-  assert.ok(host.messages.some((message) => message.transfer === 'Deleted 2 items from FTP folder.'));
+  assert.match(host.warningCalls[0][0], /FTPS folders and all their contents will be permanently deleted/);
+  assert.ok(host.messages.some((message) => message.transfer === 'Deleted 2 items from FTPS folder.'));
 });
 
 test('FTP deletion reports an error when the server leaves the folder in place', async (t) => {
@@ -1824,4 +1826,162 @@ test('disposing after the first local delete prevents later items in the batch',
   await assert.rejects(fs.access(first), { code: 'ENOENT' });
   assert.equal(await fs.readFile(second, 'utf8'), 'second');
   assert.deepEqual(host.localDeleteCalls.map((call) => call.path), [first]);
+});
+
+test('first SFTP trust prompt offers cancellation', async (t) => {
+  const host = await createPanel(t);
+  host.setWarning('Cancel');
+  assert.equal(await host.instance.confirmSftpHostKey('Test fingerprint', false), undefined);
+  assert.equal(host.messages.at(-1).cancelLabel, 'Cancel');
+});
+
+test('lost dialogs cancel safely on hide, reload and delivery failure', { timeout: 3000 }, async (t) => {
+  const host = await createPanel(t);
+  const panel = host.instance.panel;
+  host.setWarning(new Promise(() => {}));
+  const prompt = () => host.instance.showMessageDialog({ title: 'Confirm', message: 'test' });
+  const first = host.instance.enqueue(prompt);
+  await new Promise((resolve) => setImmediate(resolve));
+  panel.webview.receive({ type: 'ready' });
+  assert.equal(await first, false);
+  await host.instance.enqueue(async () => {});
+  const second = prompt();
+  panel.visible = false;
+  panel.viewChanged();
+  assert.equal(await second, false);
+  assert.equal(await prompt(), false);
+  panel.visible = true;
+  await host.send({ type: 'ready' });
+  panel.webview.postMessage = async () => false;
+  assert.equal(await prompt(), false);
+  panel.webview.postMessage = async () => { throw new Error('disposed'); };
+  assert.equal(await prompt(), false);
+  assert.equal(host.instance.messageDialogRequests.size, 0);
+});
+
+test('MCP acknowledgement bypasses the operation queue', { timeout: 2000 }, async (t) => {
+  const host = await createPanel(t);
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const blocked = host.instance.enqueue(() => gate);
+  try {
+    const reply = host.instance.requestAgentUi({ action: 'navigate' });
+    const { requestId } = host.messages.at(-1);
+    host.instance.panel.webview.receive({ type: 'agent-ui-result', requestId, success: true });
+    assert.equal((await reply).success, true);
+  } finally { release(); await blocked; }
+});
+
+test('remote preview rejects advertised and streamed sizes beyond 5 MiB', async (t) => {
+  const host = await createPanel(t);
+  const entry = { name: 'large.txt', size: 5 * 1024 * 1024 + 1, isFile: true };
+  host.client.entries.set('/', [entry]);
+  host.client.remoteFiles.set('/large.txt', Buffer.alloc(entry.size));
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  const view = { type: 'open-file', pane: 'remote', path: '/large.txt' };
+  await host.send(view);
+  assert.ok(!host.client.operations.includes('download:/large.txt'));
+  entry.size = 0;
+  await host.send(view);
+  assert.ok(host.client.operations.includes('download:/large.txt'));
+  assert.equal(host.messages.filter((m) => m.operation === 'open-file' && /5 MiB/.test(m.error)).length, 2);
+});
+
+test('upload preserves a destination created during transfer and cleans staging', async (t) => {
+  const host = await createPanel(t);
+  const source = path.join(workspaceRoot, 'report.txt');
+  await fs.writeFile(source, 'ours');
+  await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+  const upload = host.client.uploadFrom.bind(host.client);
+  host.client.uploadFrom = async (...args) => {
+    await upload(...args);
+    host.client.remoteFiles.set('/report.txt', 'theirs');
+    host.client.entries.set('/', [{ name: 'report.txt', isFile: true }]);
+  };
+  await host.send({ type: 'copy', source: 'local', path: source });
+  assert.equal(host.client.remoteFiles.get('/report.txt'), 'theirs');
+  assert.ok(![...host.client.remoteFiles.keys()].some((key) => key.endsWith('.uploading')));
+  assert.ok(host.messages.some((m) => m.operation === 'copy' && /changed during upload/.test(m.error)));
+});
+
+for (const removed of [true, false]) {
+  test('FTP 550 checks the parent without retrying when the folder ' + (removed ? 'disappeared' : 'remains'), async (t) => {
+    const host = await createPanel(t);
+    host.client.entries.set('/', [{ name: 'folder', isDirectory: true }]);
+    host.client.entries.set('/folder', []);
+    host.setWarning('Delete');
+    await host.send({ type: 'connect', profile: { host: 'ftp.example', username: 'u' }, password: 'p' });
+    let calls = 0;
+    host.client.removeEmptyDir = async () => {
+      calls++;
+      if (removed) host.client.entries.set('/', []);
+      throw Object.assign(new Error('550 Remove directory operation failed'), { code: 550 });
+    };
+    await host.send({ type: 'delete', pane: 'remote', paths: ['/folder'] });
+    assert.equal(calls, 1);
+    assert.equal(host.messages.some((m) => m.operation === 'delete' && /550/.test(m.error)), !removed);
+    assert.equal(host.messages.some((m) => /^Deleted /.test(m.transfer ?? '')), removed);
+  });
+}
+
+test('disconnected navigation does not push a previous connection into the draft', async (t) => {
+  const host = await createPanel(t);
+  await host.send({ type: 'connect', profile: { host: 'a.test', username: 'a' }, password: 'a' });
+  await host.send({ type: 'disconnect' });
+  const before = host.messages.length;
+  await host.send({ type: 'navigate', pane: 'local', path: workspaceRoot });
+  assert.ok(host.messages.slice(before).every((m) => !m.profile));
+});
+
+test('manual download keeps the approved folder even when MCP tries to navigate', async (t) => {
+  const host = await createPanel(t);
+  const root = await fs.realpath(workspaceRoot);
+  const other = path.join(root, 'other');
+  await fs.mkdir(other);
+  await fs.writeFile(path.join(root, 'b.txt'), 'original');
+  await fs.writeFile(path.join(other, 'b.txt'), 'unrelated');
+  host.instance.localPath = root;
+  host.client.entries.set('/', ['a.txt', 'b.txt'].map((name) => ({ name, isFile: true, size: 3 })));
+  host.client.remoteFiles.set('/a.txt', 'one');
+  host.client.remoteFiles.set('/b.txt', 'two');
+  await host.send({ type: 'connect', profile: { host: 'a.test', username: 'a' }, password: 'a' });
+  CommanderPanel.current = host.instance;
+  const sessionId = host.instance.agentSessionId;
+  await host.instance.grantAgentAccess('/', root, sessionId);
+  const download = host.client.downloadTo.bind(host.client);
+  host.client.downloadTo = async (target, source) => {
+    if (source === '/a.txt') {
+      await assert.rejects(host.instance.handleAgentRequest({ method: 'navigate_local', params: { sessionId, path: other } }), /copy to finish/);
+      // Even a late acknowledgement from an earlier request cannot redirect the second file.
+      host.instance.localPath = other;
+    }
+    await download(target, source);
+  };
+  host.setWarning('Replace');
+  await host.instance.copy('remote', ['/a.txt', '/b.txt']);
+  assert.equal(await fs.readFile(path.join(root, 'b.txt'), 'utf8'), 'two');
+  assert.equal(await fs.readFile(path.join(other, 'b.txt'), 'utf8'), 'unrelated');
+});
+
+test('manual replacement preserves local edits made during download and removes staging', async (t) => {
+  const host = await createPanel(t);
+  const target = path.join(workspaceRoot, 'report.txt');
+  await fs.writeFile(target, 'original');
+  host.client.entries.set('/', [{ name: 'report.txt', isFile: true, size: 3 }]);
+  await host.send({ type: 'connect', profile: { host: 'a.test', username: 'a' }, password: 'a' });
+  host.client.downloadTo = async (staging) => {
+    await fs.writeFile(staging, 'new');
+    await fs.writeFile(target, 'edited locally');
+  };
+  host.setWarning('Replace');
+  await assert.rejects(host.instance.copy('remote', ['/report.txt']), /Destination changed/);
+  assert.equal(await fs.readFile(target, 'utf8'), 'edited locally');
+  assert.deepEqual(await fs.readdir(workspaceRoot), ['report.txt']);
+});
+
+test('nested destinations are valid under a filesystem root and cannot escape a subfolder', async (t) => {
+  const host = await createPanel(t);
+  const items = [{ relativePath: 'bmftp-test-' + path.basename(workspaceRoot) + '/child.txt', kind: 'file' }];
+  assert.deepEqual(await host.instance.checkCopyDestinations('remote', items, path.parse(workspaceRoot).root, new Map()), []);
+  await assert.rejects(host.instance.checkCopyDestinations('remote', [{ relativePath: '../outside', kind: 'file' }], workspaceRoot, new Map()), /escape/);
 });
